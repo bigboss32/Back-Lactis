@@ -35,8 +35,17 @@ def build_crud_router(
         params: PageParams = Depends(page_params),
         search: str | None = Query(None, description="Búsqueda por texto"),
         estado: str | None = Query(None, description="Filtrar por estado"),
+        incluir_eliminados: bool = Query(
+            False,
+            description="Incluir también los registros borrados en suave (soft delete)",
+        ),
     ) -> Any:
-        items, total = service_cls(db, ctx).listar(params, search=search, estado=estado)
+        items, total = service_cls(db, ctx).listar(
+            params,
+            search=search,
+            estado=estado,
+            incluir_eliminados=incluir_eliminados,
+        )
         return Page.build(items, total, params)
 
     @router.get("/{entity_id}", response_model=read_schema, summary=f"Obtener {modulo} por id")

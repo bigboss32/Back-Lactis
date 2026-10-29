@@ -555,11 +555,63 @@ class UsuarioService(BaseService[Usuario]):
         else:
             usuario.roles_ctx = usuario.roles
 
-    def listar(self, params: PageParams, **kwargs: Any) -> tuple[list[Usuario], int]:
-        items, total = super().listar(params, **kwargs)
+    def listar(
+        self,
+        params: PageParams,
+        *,
+        incluir_eliminados: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[Usuario], int]:
+        items, total = super().listar(
+            params, incluir_eliminados=incluir_eliminados, **kwargs
+        )
         for usuario in items:
             self._adjuntar_roles_ctx(usuario)
+        if incluir_eliminados:
+            self._marcar_eliminados(items)
         return items, total
+
+    def _marcar_eliminados(self, usuarios: list[Usuario]) -> None:
+        """Completa `eliminado_por` y `eliminado_en` en las cuentas borradas.
+
+        El listado normal nunca las devuelve; con "Ver eliminados" sí, y la
+        pantalla necesita decir quién las borró. Se resuelve EN BLOQUE —una
+        consulta a la bitácora y otra a los nombres—, no una por fila. Si la
+        cuenta se borró antes de que existiera la bitácora se cae a `updated_by`,
+        que el soft delete deja apuntando a quien lo hizo (igual que
+        `_quien_borro`).
+        """
+        borrados = [u for u in usuarios if u.deleted_at is not None]
+        if not borrados:
+            return
+        from app.modules.auditoria.models import Auditoria
+
+        filas = self.db.scalars(
+            select(Auditoria)
+            .where(
+                Auditoria.entidad == Usuario.__name__,
+                Auditoria.entidad_id.in_([u.id for u in borrados]),
+                Auditoria.accion == "eliminar",
+            )
+            .order_by(Auditoria.created_at.asc())
+        ).all()
+        autores: dict[uuid.UUID, uuid.UUID | None] = {}
+        for fila in filas:
+            # Ascendente: la última pasada es el borrado más reciente.
+            autores[fila.entidad_id] = fila.usuario_id
+
+        ids_autores = {
+            autores[u.id] if u.id in autores else u.updated_by for u in borrados
+        }
+        ids_autores.discard(None)
+        nombres: dict[uuid.UUID, str] = {}
+        if ids_autores:
+            for autor in self.db.scalars(select(Usuario).where(Usuario.id.in_(ids_autores))):
+                nombres[autor.id] = autor.nombre_completo
+        for usuario in borrados:
+            autor_id = autores[usuario.id] if usuario.id in autores else usuario.updated_by
+            usuario.eliminado_por = nombres.get(autor_id) if autor_id is not None else None
+            usuario.eliminado_en = usuario.deleted_at
 
     def obtener(self, entity_id: uuid.UUID) -> Usuario:
         usuario = super().obtener(entity_id)

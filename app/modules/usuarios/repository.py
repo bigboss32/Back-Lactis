@@ -20,13 +20,19 @@ class UsuarioRepository(BaseRepository[Usuario]):
     # El superadmin administra usuarios de todas las empresas sin header
     tenant_required = False
 
-    def base_query(self) -> Select:
+    def base_query(self, *, incluir_eliminados: bool = False) -> Select:
         """Scoping por MEMBRESÍA y no por Usuario.empresa_id: el admin de una
         empresa ve/edita a todo el que tenga un rol en ella, aunque su empresa
         principal sea otra. Sin este override, el admin de A no vería a un
         miembro cuya principal es B.
+
+        `incluir_eliminados=True` deja pasar las cuentas borradas: es lo que usa
+        el listado con "Ver eliminados". El alcance por membresía se mantiene,
+        así que cada quesera sigue viendo solo las cuentas suyas (borradas o no).
         """
-        stmt = select(Usuario).where(Usuario.deleted_at.is_(None))
+        stmt = select(Usuario)
+        if not incluir_eliminados:
+            stmt = stmt.where(Usuario.deleted_at.is_(None))
         if self.empresa_id is not None:
             stmt = stmt.where(
                 select(UsuarioRol.id)
@@ -75,7 +81,7 @@ class RolRepository(BaseRepository[Rol]):
     # contexto de empresa aunque el modelo tenga empresa_id.
     tenant_required = False
 
-    def base_query(self) -> Select:
+    def base_query(self, *, incluir_eliminados: bool = False) -> Select:
         """Una quesera ve SUS roles y las PLANTILLAS de sistema (empresa_id NULL).
 
         Las plantillas se ven a propósito: son el catálogo compartido que la
@@ -83,8 +89,13 @@ class RolRepository(BaseRepository[Rol]):
         NO se ve nunca es un rol de la otra quesera — ni en el listado, ni al
         pedirlo por id, ni al comprobar si un nombre está libre (todo pasa por
         este base_query).
+
+        `incluir_eliminados=True` deja pasar los roles borrados; lo usa el
+        listado genérico cuando se pide explícitamente.
         """
-        stmt = select(Rol).where(Rol.deleted_at.is_(None))
+        stmt = select(Rol)
+        if not incluir_eliminados:
+            stmt = stmt.where(Rol.deleted_at.is_(None))
         if self.empresa_id is not None:
             stmt = stmt.where(or_(Rol.empresa_id == self.empresa_id, Rol.empresa_id.is_(None)))
         return stmt
@@ -149,8 +160,10 @@ class LoginAuditRepository(BaseRepository[LoginAudit]):
     # El superadmin sin X-Empresa-Id revisa toda la instalación.
     tenant_required = False
 
-    def base_query(self) -> Select:
-        stmt = select(LoginAudit).where(LoginAudit.deleted_at.is_(None))
+    def base_query(self, *, incluir_eliminados: bool = False) -> Select:
+        stmt = select(LoginAudit)
+        if not incluir_eliminados:
+            stmt = stmt.where(LoginAudit.deleted_at.is_(None))
         if self.empresa_id is not None:
             stmt = stmt.where(
                 select(UsuarioRol.id)

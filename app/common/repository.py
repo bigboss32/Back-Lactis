@@ -27,8 +27,17 @@ class BaseRepository(Generic[ModelT]):
         self.empresa_id = empresa_id
 
     # ------------------------------------------------------------------ query
-    def base_query(self) -> Select:
-        stmt = select(self.model).where(self.model.deleted_at.is_(None))
+    def base_query(self, *, incluir_eliminados: bool = False) -> Select:
+        """Consulta base del repositorio.
+
+        `incluir_eliminados=True` trae TAMBIÉN las filas borradas en suave. Solo
+        lo usan los listados que lo ofrecen explícitamente (por ejemplo el
+        "Ver eliminados" de Usuarios): el resto del CRUD sigue sin verlas, para
+        que un borrado no se pueda editar ni volver a borrar por accidente.
+        """
+        stmt = select(self.model)
+        if not incluir_eliminados:
+            stmt = stmt.where(self.model.deleted_at.is_(None))
         if hasattr(self.model, "empresa_id"):
             if self.empresa_id is not None:
                 stmt = stmt.where(self.model.empresa_id == self.empresa_id)
@@ -73,8 +82,9 @@ class BaseRepository(Generic[ModelT]):
         filters: dict[str, Any] | None = None,
         extra_criteria: list[Any] | None = None,
         order_by: Any = None,
+        incluir_eliminados: bool = False,
     ) -> tuple[list[ModelT], int]:
-        stmt = self.base_query()
+        stmt = self.base_query(incluir_eliminados=incluir_eliminados)
         stmt = self.apply_search(stmt, search)
         stmt = self.apply_filters(stmt, filters)
         if estado:

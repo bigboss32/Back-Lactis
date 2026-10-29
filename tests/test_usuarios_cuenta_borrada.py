@@ -183,6 +183,44 @@ def test_la_reactivacion_queda_en_la_bitacora_con_quien_la_borro(
     assert fila.despues is not None and fila.despues["deleted_at"] is None
 
 
+def test_el_listado_puede_mostrar_los_borrados_con_quien_los_borro(client, base_datos):
+    """La pantalla de Usuarios ofrece "Ver eliminados": el listado tiene que
+    devolver las cuentas borradas, con el nombre de quien las borró y la fecha."""
+    headers = auth_headers(client, "admin.a")
+    roles = _roles_por_nombre(client, headers)
+
+    creado = client.post(
+        "/api/v1/usuarios",
+        json=_payload("listado@pruebas.com", "listado", rol_ids=[roles["Auxiliar"]]),
+        headers=headers,
+    )
+    assert creado.status_code == 201, creado.text
+    usuario_id = creado.json()["id"]
+    assert client.delete(f"/api/v1/usuarios/{usuario_id}", headers=headers).status_code == 204
+
+    # Sin el filtro, la cuenta borrada sigue sin aparecer (comportamiento de siempre)
+    vivos = client.get("/api/v1/usuarios?page_size=100", headers=headers).json()
+    assert usuario_id not in {u["id"] for u in vivos["items"]}
+
+    # Con incluir_eliminados sí, y la fila dice quién la borró y cuándo
+    todos = client.get(
+        "/api/v1/usuarios?page_size=100&incluir_eliminados=true", headers=headers
+    )
+    assert todos.status_code == 200, todos.text
+    fila = next((u for u in todos.json()["items"] if u["id"] == usuario_id), None)
+    assert fila is not None, "la cuenta borrada debe verse con incluir_eliminados"
+    assert fila["eliminado_por"] == "Admin.A Prueba"
+    assert fila["eliminado_en"] is not None
+    assert fila["reactivado"] is False
+
+    # El alcance por empresa se mantiene: B no ve la cuenta borrada de A
+    headers_b = auth_headers(client, "admin.b")
+    ajenos = client.get(
+        "/api/v1/usuarios?page_size=100&incluir_eliminados=true", headers=headers_b
+    ).json()
+    assert usuario_id not in {u["id"] for u in ajenos["items"]}
+
+
 def test_una_carrera_de_unicidad_da_409_y_no_500(client, base_datos, monkeypatch):
     """Si otra petición inserta el mismo correo entre la validación y el INSERT,
     el índice de la base es el que avisa. Eso también tiene que ser un 409."""
