@@ -1,16 +1,26 @@
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
+from app.common.models import ESTADO_ACTIVO
 from app.common.service import BaseService, serialize_entity
 from app.core.exceptions import BusinessError, ConflictError, ForbiddenError, NotFoundError
 from app.core.pagination import PageParams
 from app.core.permissions import ROL_SUPERADMIN
 from app.core.security import hash_password
 from app.modules.empresas.models import Empresa
-from app.modules.usuarios.models import Permiso, Rol, Usuario, UsuarioRol
+from app.modules.usuarios.models import (
+    PasswordResetToken,
+    Permiso,
+    RefreshToken,
+    Rol,
+    Usuario,
+    UsuarioRol,
+)
 from app.modules.usuarios.repository import PermisoRepository, RolRepository, UsuarioRepository
 from app.utils.files import save_upload
 
@@ -26,16 +36,61 @@ class UsuarioService(BaseService[Usuario]):
     # desde UNA empresa afecta su cuenta GLOBAL en todas sus empresas
     # (consecuencia del modelo de cuenta única).
 
-    def _validar_unicos(self, data: dict[str, Any], exclude_id: uuid.UUID | None = None) -> None:
+    # Campos que se reescriben cuando una cuenta borrada se reutiliza: son los
+    # datos del formulario de creación, no el historial de la cuenta.
+    CAMPOS_REUTILIZABLES = (
+        "nombre",
+        "apellido",
+        "documento",
+        "correo",
+        "telefono",
+        "username",
+        "empresa_id",
+        "sucursal_id",
+    )
+
+    def _ocupados(
+        self, data: dict[str, Any], exclude_id: uuid.UUID | None = None
+    ) -> tuple[Usuario | None, Usuario | None]:
+        """Las cuentas (vivas o borradas) que ya tienen ese correo y ese username.
+
+        Se busca SIN el filtro de `base_query()`: el índice único de la base
+        tampoco lo aplica. Devuelve (por correo, por username).
+        """
         repo = UsuarioRepository(self.db)  # sin filtro tenant: unicidad global
-        if data.get("username") and repo.exists_where(
-            Usuario.username == data["username"], exclude_id=exclude_id
+        correo = data.get("correo")
+        username = data.get("username")
+        return (
+            repo.correo_ocupado(correo, exclude_id=exclude_id) if correo else None,
+            repo.username_ocupado(username, exclude_id=exclude_id) if username else None,
+        )
+
+    def _exigir_libres(
+        self,
+        por_correo: Usuario | None,
+        por_username: Usuario | None,
+        data: dict[str, Any],
+    ) -> None:
+        """Un duplicado VIVO es un 409 de siempre, y no se toca."""
+        if por_username is not None and por_username.deleted_at is None:
+            raise ConflictError(f"El username '{data.get('username')}' ya está en uso")
+        if por_correo is not None and por_correo.deleted_at is None:
+            raise ConflictError(f"El correo '{data.get('correo')}' ya está registrado")
+
+    def _validar_unicos(self, data: dict[str, Any], exclude_id: uuid.UUID | None = None) -> None:
+        por_correo, por_username = self._ocupados(data, exclude_id=exclude_id)
+        self._exigir_libres(por_correo, por_username, data)
+        # Al EDITAR no se resucita nada: reutilizar una cuenta borrada es una
+        # decisión de la creación, no un efecto de cambiarle el correo a otro.
+        for usuario, etiqueta, valor in (
+            (por_username, "username", data.get("username")),
+            (por_correo, "correo", data.get("correo")),
         ):
-            raise ConflictError(f"El username '{data['username']}' ya está en uso")
-        if data.get("correo") and repo.exists_where(
-            Usuario.correo == data["correo"], exclude_id=exclude_id
-        ):
-            raise ConflictError(f"El correo '{data['correo']}' ya está registrado")
+            if usuario is not None and usuario.deleted_at is not None:
+                raise ConflictError(
+                    f"El {etiqueta} '{valor}' pertenece a una cuenta que se borró. "
+                    "Restaure esa cuenta o use otro dato."
+                )
 
     def _cargar_roles(self, rol_ids: list[uuid.UUID], empresa_id: uuid.UUID | None) -> list[Rol]:
         """Carga los roles que se le van a colgar a un usuario EN una empresa.
@@ -57,17 +112,196 @@ class UsuarioService(BaseService[Usuario]):
             raise ForbiddenError("Solo un Administrador General puede asignar ese rol")
         return roles
 
+    def _empresa_del_nuevo(self, data: dict[str, Any]) -> uuid.UUID | None:
+        """Empresa donde nace la cuenta: un admin de empresa no elige, manda su
+        contexto; el superadmin puede indicarla y, si no, cae en la activa."""
+        if not self.ctx.is_superadmin:
+            return self.ctx.empresa_id
+        return data.get("empresa_id") or self.ctx.empresa_id
+
+    def _cuenta_dormida(
+        self,
+        por_correo: Usuario | None,
+        por_username: Usuario | None,
+        empresa_id: uuid.UUID | None,
+    ) -> Usuario | None:
+        """La cuenta BORRADA que ocupa ese correo o ese username, si se puede reutilizar.
+
+        El índice UNIQUE de la base no distingue borrados, así que esa fila sigue
+        ocupando el dato: o se reutiliza, o el INSERT revienta con un 500 que no
+        explica nada. Se reutiliza SOLO si es la misma cuenta por los dos datos
+        (o por el que choque) y si la empresa tiene derecho a ella: un
+        administrador no se queda con la cuenta borrada de otra quesera.
+        """
+        dormidas = {
+            u.id: u
+            for u in (por_correo, por_username)
+            if u is not None and u.deleted_at is not None
+        }
+        if not dormidas:
+            return None
+        if len(dormidas) > 1:
+            raise ConflictError(
+                "El correo y el username pertenecen a DOS cuentas borradas distintas. "
+                "Use un correo o un username libres."
+            )
+        dormida = next(iter(dormidas.values()))
+        if not self.ctx.is_superadmin and dormida.empresa_id != empresa_id:
+            etiqueta = "correo" if por_correo is dormida else "username"
+            raise ConflictError(
+                f"El {etiqueta} pertenece a una cuenta eliminada de otra empresa. "
+                "Use otro dato o pida al Administrador General que la restaure."
+            )
+        return dormida
+
+    def _quien_borro(self, usuario: Usuario) -> tuple[str | None, datetime | None]:
+        """Quién eliminó la cuenta y cuándo, para poder decirlo al reactivarla.
+
+        La respuesta sale de la BITÁCORA (el renglón 'eliminar' de esa cuenta),
+        que es la fuente que no se pierde. Si la cuenta se borró antes de que
+        existiera la bitácora, se cae a `updated_by`, que el soft delete deja
+        apuntando a quien lo hizo.
+        """
+        from app.modules.auditoria.models import Auditoria
+
+        fila = self.db.scalars(
+            select(Auditoria)
+            .where(
+                Auditoria.entidad == Usuario.__name__,
+                Auditoria.entidad_id == usuario.id,
+                Auditoria.accion == "eliminar",
+            )
+            .order_by(Auditoria.created_at.desc())
+            .limit(1)
+        ).first()
+        borrado_en = usuario.deleted_at or (fila.created_at if fila is not None else None)
+        autor_id = fila.usuario_id if fila is not None else usuario.updated_by
+        if autor_id is None:
+            return None, borrado_en
+        autor = self.db.scalars(select(Usuario).where(Usuario.id == autor_id)).first()
+        return (autor.nombre_completo if autor is not None else None), borrado_en
+
+    def _reemplazar_asignaciones(
+        self, usuario: Usuario, roles: list[Rol], empresa_id: uuid.UUID | None
+    ) -> None:
+        """Deja al usuario EXACTAMENTE con esos roles, sin duplicados transitorios.
+
+        Diff como en `asignar_roles`: se conservan las filas que siguen, se
+        quitan las que sobran y se agregan solo las nuevas, para que los índices
+        únicos de `usuario_roles` no vean pares repetidos dentro del mismo flush.
+        """
+        deseadas = {
+            (None if rol.nombre == ROL_SUPERADMIN else empresa_id, rol.id): rol
+            for rol in roles
+        }
+        for asignacion in list(usuario.asignaciones):
+            clave = (asignacion.empresa_id, asignacion.rol_id)
+            if clave in deseadas:
+                deseadas.pop(clave)
+            else:
+                usuario.asignaciones.remove(asignacion)
+        for (empresa, _), rol in deseadas.items():
+            usuario.asignaciones.append(UsuarioRol(rol=rol, empresa_id=empresa))
+
+    def _reactivar(
+        self,
+        usuario: Usuario,
+        data: dict[str, Any],
+        rol_ids: list[uuid.UUID],
+        password: str,
+    ) -> Usuario:
+        """Reutiliza la fila de una cuenta borrada para la cuenta que se está creando.
+
+        Es la única salida honesta: el UNIQUE de correo/username no distingue
+        borrados, así que esa fila no se puede dejar atrás. Se reescriben los
+        datos del formulario, la contraseña y los roles (la cuenta es nueva para
+        todos los efectos), se revocan los refresh tokens y los enlaces de
+        recuperación que hubieran quedado vivos —si no, las sesiones de la
+        cuenta borrada volverían a servir— y se registra en la bitácora como
+        'restaurar', con quién la había eliminado y cuándo.
+        """
+        antes = serialize_entity(usuario)
+        antes.pop("hashed_password", None)
+        eliminado_por, eliminado_en = self._quien_borro(usuario)
+        antes["eliminado_por"] = eliminado_por
+
+        usuario.deleted_at = None
+        usuario.estado = ESTADO_ACTIVO
+        usuario.bloqueado = False
+        usuario.intentos_fallidos = 0
+        usuario.ultimo_acceso = None
+        for campo in self.CAMPOS_REUTILIZABLES:
+            if campo in data:
+                setattr(usuario, campo, data[campo])
+        usuario.hashed_password = hash_password(password)
+        usuario.updated_by = self.ctx.user_id
+        self._reemplazar_asignaciones(
+            usuario, self._cargar_roles(rol_ids, usuario.empresa_id), usuario.empresa_id
+        )
+
+        ahora = datetime.now(timezone.utc)
+        self.db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.usuario_id == usuario.id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=ahora)
+        )
+        self.db.execute(
+            update(PasswordResetToken)
+            .where(PasswordResetToken.usuario_id == usuario.id, PasswordResetToken.used_at.is_(None))
+            .values(used_at=ahora)
+        )
+        self.db.flush()
+
+        despues = serialize_entity(usuario)
+        despues.pop("hashed_password", None)
+        self._audit("restaurar", usuario.id, antes, despues)
+
+        # Campos transitorios (no son columnas): UsuarioRead los expone para que
+        # la pantalla pueda avisar de quién la había eliminado.
+        usuario.reactivado = True
+        usuario.eliminado_por = eliminado_por
+        usuario.eliminado_en = eliminado_en
+        self._adjuntar_roles_ctx(usuario)
+        return usuario
+
+    @staticmethod
+    def _es_duplicado_de_usuario(exc: IntegrityError) -> bool:
+        """True si el UNIQUE que falló es el de `usuarios.correo` o `username`.
+
+        Aquí solo se traduce ese caso: la validación previa ya vio las cuentas
+        vivas Y las borradas, así que llegar hasta acá significa que otra
+        petición insertó el mismo dato entre la comprobación y el INSERT. El
+        resto de errores de la base sigue saliendo como 500, para no esconder un
+        defecto real (la misma regla de `app/core/exceptions.py`).
+        """
+        texto = str(getattr(exc, "orig", exc))
+        return any(
+            marca in texto
+            for marca in (
+                "usuarios_correo_key",
+                "usuarios_username_key",
+                "usuarios.correo",
+                "usuarios.username",
+            )
+        )
+
     def crear(self, payload: Any) -> Usuario:
         data = payload.model_dump(exclude_unset=True)
         rol_ids = data.pop("rol_ids", [])
         password = data.pop("password")
-        self._validar_unicos(data)
+        empresa_id = self._empresa_del_nuevo(data)
+        data["empresa_id"] = empresa_id
+
+        por_correo, por_username = self._ocupados(data)
+        # Un duplicado vivo sigue siendo un 409 de siempre
+        self._exigir_libres(por_correo, por_username, data)
+        # Si el correo o el username están en una cuenta BORRADA, esa fila se
+        # reutiliza: es la que ocupa el dato en la base.
+        dormida = self._cuenta_dormida(por_correo, por_username, empresa_id)
+        if dormida is not None:
+            return self._reactivar(dormida, data, rol_ids, password)
+
         data["hashed_password"] = hash_password(password)
-        # Un admin de empresa solo crea usuarios dentro de su propia empresa
-        if not self.ctx.is_superadmin:
-            data["empresa_id"] = self.ctx.empresa_id
-        elif not data.get("empresa_id"):
-            data["empresa_id"] = self.ctx.empresa_id
         data["created_by"] = self.ctx.user_id
         data["updated_by"] = self.ctx.user_id
         usuario = Usuario(**data)
@@ -80,7 +314,15 @@ class UsuarioService(BaseService[Usuario]):
             )
             for rol in self._cargar_roles(rol_ids, usuario.empresa_id)
         ]
-        self.repo.add(usuario)
+        try:
+            self.repo.add(usuario)
+        except IntegrityError as exc:
+            if not self._es_duplicado_de_usuario(exc):
+                raise
+            raise ConflictError(
+                "El correo o el username acaban de quedar ocupados por otra cuenta. "
+                "Refresque la pantalla, verifique y vuelva a intentarlo."
+            ) from exc
         despues = serialize_entity(usuario)
         despues.pop("hashed_password", None)
         self._audit("crear", usuario.id, None, despues)

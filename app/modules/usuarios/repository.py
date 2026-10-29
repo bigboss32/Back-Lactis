@@ -45,6 +45,27 @@ class UsuarioRepository(BaseRepository[Usuario]):
         )
         return self.db.scalars(stmt).first()
 
+    # ------------------------------------------- datos que ocupan las cuentas
+    # Los índices UNIQUE de `usuarios.correo` y `usuarios.username` NO filtran
+    # `deleted_at`: una cuenta borrada en suave sigue ocupando su correo y su
+    # username, y volver a usarlos revienta el INSERT. Por eso la validación de
+    # unicidad no puede preguntar por `base_query()` (que esconde los borrados):
+    # pregunta por estas dos, que sí los ven, y el servicio decide qué hacer.
+    # Mismo criterio que `RolRepository.nombre_ocupado`.
+    def correo_ocupado(self, correo: str, *, exclude_id: uuid.UUID | None = None) -> Usuario | None:
+        stmt = select(Usuario).where(Usuario.correo == correo)
+        if exclude_id is not None:
+            stmt = stmt.where(Usuario.id != exclude_id)
+        return self.db.scalars(stmt.limit(1)).first()
+
+    def username_ocupado(
+        self, username: str, *, exclude_id: uuid.UUID | None = None
+    ) -> Usuario | None:
+        stmt = select(Usuario).where(Usuario.username == username)
+        if exclude_id is not None:
+            stmt = stmt.where(Usuario.id != exclude_id)
+        return self.db.scalars(stmt.limit(1)).first()
+
 
 class RolRepository(BaseRepository[Rol]):
     model = Rol

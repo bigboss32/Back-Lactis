@@ -107,6 +107,13 @@ class UsuarioRead(AuditRead):
     empresas: list[str] = Field(
         default=[], validation_alias=AliasChoices("empresas_nombres", "empresas")
     )
+    # Solo vienen informados cuando el POST reactivó una cuenta que estaba
+    # borrada (el correo/username seguían ocupados en la base). Dicen quién la
+    # había eliminado y cuándo, para que la pantalla pueda avisarlo. En una
+    # lectura normal, los tres quedan en su valor por omisión.
+    reactivado: bool = False
+    eliminado_por: str | None = None
+    eliminado_en: datetime | None = None
 
 
 class AsignarRoles(BaseSchema):
