@@ -104,14 +104,21 @@ def editar_viaje(
 
 @router.delete(
     "/viajes/{viaje_id}", status_code=status.HTTP_204_NO_CONTENT,
-    summary="Eliminar viaje (solo sin abonos)",
+    summary="Eliminar viaje (con abonos solo si se pide expresamente)",
 )
 def eliminar_viaje(
     viaje_id: uuid.UUID,
     db: DbSession,
+    con_abonos: bool = Query(
+        False,
+        description=(
+            "Confirma que se borren también los abonos ya cobrados del viaje. Sin esto, un "
+            "viaje con plata recibida se rechaza con 422."
+        ),
+    ),
     ctx: RequestContext = Depends(require_permission("transporte", "eliminar")),
 ) -> None:
-    ViajeService(db, ctx).eliminar(viaje_id)
+    ViajeService(db, ctx).eliminar(viaje_id, con_abonos=con_abonos)
 
 
 @router.post(

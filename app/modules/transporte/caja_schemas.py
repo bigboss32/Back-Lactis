@@ -19,7 +19,7 @@ from pydantic import Field, model_validator
 from app.common.schemas import BaseSchema, TenantRead
 
 TipoMovimiento = Literal["prestamo", "pago", "aporte", "retiro"]
-Contraparte = Literal["quesera", "conductor"]
+Contraparte = Literal["quesera", "conductor", "admin"]
 Granularidad = Literal["dia", "semana", "mes"]
 
 
@@ -58,11 +58,11 @@ class MovimientoRead(TenantRead):
 
 # ---------------------------------------------------------------------- deudas
 class DeudaTurbo(BaseSchema):
-    """Lo que la turbo le debe a UNA contraparte: la quesera, o un chofer por su
-    nombre. `saldo` negativo = la turbo le pagó de más (queda a favor de ella)."""
+    """Lo que la turbo le debe a UNA contraparte: la quesera, el administrador, o un chofer
+    por su nombre. `saldo` negativo = la turbo le pagó de más (queda a favor de ella)."""
 
-    contraparte: str  # 'quesera' | 'conductor'
-    nombre: str | None  # null para la quesera
+    contraparte: str  # 'quesera' | 'conductor' | 'admin'
+    nombre: str | None  # null para la quesera y el administrador
     prestado: Decimal  # préstamos recibidos de esa contraparte
     gastos_pagados: Decimal  # gastos que esa contraparte puso de su bolsillo
     pagado: Decimal  # lo que la turbo ya le devolvió

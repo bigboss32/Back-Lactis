@@ -63,7 +63,7 @@ def listar_movimientos(
     search: str | None = Query(None, description="Concepto o nombre del chofer"),
     vehiculo_id: uuid.UUID | None = Query(None),
     tipo: str | None = Query(None, description="prestamo | pago | aporte | retiro"),
-    contraparte: str | None = Query(None, description="quesera | conductor"),
+    contraparte: str | None = Query(None, description="quesera | conductor | admin"),
     desde: date | None = Query(None),
     hasta: date | None = Query(None),
 ) -> Page[MovimientoRead]:

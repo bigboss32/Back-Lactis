@@ -978,6 +978,160 @@ def test_la_cuenta_se_bloquea_por_vehiculo_y_en_orden():
     assert [p[0] for p in parametros] == [a, b]  # siempre en el mismo orden
 
 
+# ================================================== el administrador también presta
+def deudas_por_contraparte(client, headers) -> dict:
+    return {
+        (d["contraparte"], d["nombre"]): plata(d["saldo"])
+        for d in caja(client, headers)["estado"]["deudas"]
+    }
+
+
+def test_el_administrador_puede_prestarle_a_la_turbo_y_es_una_deuda_aparte(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    r = movimiento(client, headers, vehiculo["id"], "prestamo", 300000, contraparte="admin",
+                   contraparte_nombre="ignorado")
+    assert r.status_code == 201, r.text
+    assert r.json()["contraparte"] == "admin" and r.json()["contraparte_nombre"] is None
+    assert movimiento(client, headers, vehiculo["id"], "prestamo", 500000).status_code == 201
+    peaje = gasto_general(client, headers, vehiculo["id"], 40000)  # lo puso Yojan
+    assert peaje["pagado_por"] == "conductor"
+
+    # Cada uno es su propia deuda, y todas suman el total de la turbo
+    assert deudas_por_contraparte(client, headers) == {
+        ("admin", None): 300_000, ("quesera", None): 500_000, ("conductor", "Yojan"): 40_000,
+    }
+    estado = caja(client, headers)["estado"]
+    assert plata(estado["total_deuda"]) == 840_000
+    assert plata(estado["caja"]) == 800_000  # 300.000 + 500.000 prestados; el peaje lo puso Yojan
+
+    # Un pago al administrador solo baja SU deuda
+    r = movimiento(client, headers, vehiculo["id"], "pago", 100000, contraparte="admin")
+    assert r.status_code == 201, r.text
+    assert deudas_por_contraparte(client, headers)[("admin", None)] == 200_000
+    assert deudas_por_contraparte(client, headers)[("quesera", None)] == 500_000
+
+
+def test_no_se_le_paga_al_administrador_mas_de_lo_que_se_le_debe(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    r = movimiento(client, headers, vehiculo["id"], "pago", 1000, contraparte="admin")
+    assert r.status_code == 422 and "no le debe nada al administrador" in detalle_error(r)
+
+    movimiento(client, headers, vehiculo["id"], "prestamo", 50000, contraparte="admin")
+    movimiento(client, headers, vehiculo["id"], "prestamo", 900000)  # la quesera: no cuenta aquí
+    r = movimiento(client, headers, vehiculo["id"], "pago", 60000, contraparte="admin")
+    assert r.status_code == 422 and "le debe al administrador" in detalle_error(r)
+    assert movimiento(client, headers, vehiculo["id"], "pago", 50000, contraparte="admin").status_code == 201
+
+
+def test_el_prestamo_del_administrador_ya_pagado_no_se_borra(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    prestamo = movimiento(client, headers, vehiculo["id"], "prestamo", 80000, contraparte="admin").json()
+    pago = movimiento(client, headers, vehiculo["id"], "pago", 30000, contraparte="admin").json()
+    r = client.delete(f"{API}/caja/movimientos/{prestamo['id']}", headers=headers)
+    assert r.status_code == 422 and "al administrador" in detalle_error(r)
+    assert client.delete(f"{API}/caja/movimientos/{pago['id']}", headers=headers).status_code == 204
+    assert client.delete(f"{API}/caja/movimientos/{prestamo['id']}", headers=headers).status_code == 204
+
+
+def test_aporte_retiro_y_contrapartes_raras_se_rechazan(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    for tipo in ("aporte", "retiro"):
+        r = movimiento(client, headers, vehiculo["id"], tipo, 1000, contraparte="admin")
+        assert r.status_code == 422, tipo
+    r = movimiento(client, headers, vehiculo["id"], "prestamo", 1000, contraparte="socio")
+    assert r.status_code == 422
+
+
+def test_los_movimientos_se_filtran_por_el_administrador(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    movimiento(client, headers, vehiculo["id"], "prestamo", 1000, contraparte="admin")
+    movimiento(client, headers, vehiculo["id"], "prestamo", 2000)
+    r = client.get(f"{API}/caja/movimientos?contraparte=admin", headers=headers)
+    assert r.status_code == 200
+    assert [plata(m["valor"]) for m in r.json()["items"]] == [1000]
+
+
+# ============================================== eliminar viajes desde la lista
+def viaje_cobrado(client, headers):
+    """Un viaje de la turbo con un flete de contado ($120.000) y uno a crédito con un abono
+    de $20.000 (queda por cobrar $40.000): $140.000 cobrados en total."""
+    vehiculo = crear_vehiculo(client, headers)
+    cliente = crear_cliente(client, headers)
+    viaje = crear_viaje(client, headers, vehiculo["id"], conductor_nombre="Yojan")
+    crear_servicio(client, headers, viaje["id"], cliente_nombre="Don Pedro", kilos="100",
+                   pagado_de_contado=True)
+    credito = crear_servicio(client, headers, viaje["id"], cliente_id=cliente["id"], kilos="50")
+    assert abonar(client, headers, credito["id"], fecha="2026-07-12", valor="20000").status_code == 200
+    return vehiculo, viaje
+
+
+def test_un_viaje_con_abonos_solo_se_elimina_si_se_pide_con_sus_abonos(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo, viaje = viaje_cobrado(client, headers)
+    antes = caja(client, headers)["estado"]
+    assert plata(antes["caja"]) == 140_000 and plata(antes["por_cobrar"]) == 40_000
+
+    # Por omisión se protege la plata recibida, y el mensaje dice cuánta es y qué hacer
+    r = client.delete(f"{API}/viajes/{viaje['id']}", headers=headers)
+    assert r.status_code == 422
+    assert "$140.000" in r.json()["error"]["detail"] and "abonos" in detalle_error(r)
+    assert client.get(f"{API}/viajes/{viaje['id']}", headers=headers).status_code == 200
+    r = client.delete(f"{API}/viajes/{viaje['id']}?con_abonos=false", headers=headers)
+    assert r.status_code == 422
+
+    # Confirmado "con sus abonos": el viaje se va y su plata deja de contar en todos lados
+    r = client.delete(f"{API}/viajes/{viaje['id']}?con_abonos=true", headers=headers)
+    assert r.status_code == 204, r.text
+    assert client.get(f"{API}/viajes/{viaje['id']}", headers=headers).status_code == 404
+    assert client.get(f"{API}/viajes?page_size=50", headers=headers).json()["total"] == 0
+    despues = caja(client, headers)["estado"]
+    assert plata(despues["caja"]) == 0 and plata(despues["por_cobrar"]) == 0
+    assert plata(caja(client, headers)["entradas"]["cobros_fletes"]) == 0
+    # Y el vehículo, sin viajes, ya se puede eliminar
+    assert client.delete(f"{API}/vehiculos/{vehiculo['id']}", headers=headers).status_code == 204
+
+
+def test_un_viaje_sin_abonos_se_elimina_con_o_sin_la_confirmacion(client, base_datos):
+    headers = auth_headers(client, "admin.a")
+    vehiculo = crear_vehiculo(client, headers)
+    en_curso = crear_viaje(client, headers, vehiculo["id"])
+    anulado = crear_viaje(client, headers, vehiculo["id"])
+    assert client.post(f"{API}/viajes/{anulado['id']}/anular", headers=headers).status_code == 200
+    assert client.delete(f"{API}/viajes/{en_curso['id']}", headers=headers).status_code == 204
+    assert client.delete(f"{API}/viajes/{anulado['id']}?con_abonos=true", headers=headers).status_code == 204
+    assert client.get(f"{API}/viajes?page_size=50", headers=headers).json()["total"] == 0
+
+
+def test_eliminar_un_viaje_con_abonos_tambien_respeta_la_deuda_con_el_chofer(client, base_datos):
+    """La confirmación de abonos no se salta la otra guarda: si el viaje tiene un gasto que
+    puso el chofer y ya se le pagó, borrarlo dejaría la deuda en negativo."""
+    headers = auth_headers(client, "admin.a")
+    vehiculo, viaje = viaje_cobrado(client, headers)
+    gasto_de_viaje(client, headers, viaje["id"], "peajes", 40000, pagado_por="conductor")
+    pagar_al_chofer(client, headers, vehiculo["id"], 40000)
+    r = client.delete(f"{API}/viajes/{viaje['id']}?con_abonos=true", headers=headers)
+    assert r.status_code == 422 and "no se puede hacer este cambio" in detalle_error(r)
+    assert client.get(f"{API}/viajes/{viaje['id']}", headers=headers).status_code == 200
+    # Nada se movió: cobros $140.000 menos los $40.000 que ya se le pagaron al chofer
+    assert plata(caja(client, headers)["estado"]["caja"]) == 100_000
+
+
+def test_quien_no_puede_eliminar_tampoco_con_la_confirmacion(client, base_datos, db_session):
+    empresa = base_datos["empresa_a"].id
+    admin = auth_headers(client, "admin.a")
+    _, viaje = viaje_cobrado(client, admin)
+    usuario_con_rol(db_session, empresa, "aux.viajes", "Auxiliar")
+    aux = auth_headers(client, "aux.viajes")
+    r = client.delete(f"{API}/viajes/{viaje['id']}?con_abonos=true", headers=aux)
+    assert r.status_code == 403
+    assert client.get(f"{API}/viajes/{viaje['id']}", headers=admin).status_code == 200
+
+
 # ============================================================ funciones puras
 def test_los_tramos_de_las_graficas():
     miercoles = date(2026, 7, 15)

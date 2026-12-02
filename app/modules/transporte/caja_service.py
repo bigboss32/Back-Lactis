@@ -49,6 +49,7 @@ from app.modules.transporte.caja_schemas import (
     SalidasCaja,
 )
 from app.modules.transporte.models import (
+    CONTRAPARTE_ADMIN,
     CONTRAPARTE_CONDUCTOR,
     CONTRAPARTE_QUESERA,
     MOV_APORTE,
@@ -166,8 +167,12 @@ def efecto_en_deuda(hecho: Hecho) -> Decimal:
 
 
 def _llave_de_deuda(contraparte: str | None, nombre: str | None) -> tuple[str, str]:
+    """Cada chofer es una deuda aparte (por su nombre); la quesera y el administrador, una
+    cada uno, sin nombre."""
     if contraparte == CONTRAPARTE_CONDUCTOR:
         return CONTRAPARTE_CONDUCTOR, clave_de_nombre(nombre)
+    if contraparte == CONTRAPARTE_ADMIN:
+        return CONTRAPARTE_ADMIN, ""
     return CONTRAPARTE_QUESERA, ""
 
 
@@ -213,9 +218,19 @@ def saldo_con(deudas: list[DeudaTurbo], contraparte: str, nombre: str | None) ->
 
 
 def quien_es(contraparte: str, nombre: str | None) -> str:
-    return "la quesera" if contraparte == CONTRAPARTE_QUESERA else (
-        normalizar_nombre(nombre) or SIN_NOMBRE
-    )
+    if contraparte == CONTRAPARTE_QUESERA:
+        return "la quesera"
+    if contraparte == CONTRAPARTE_ADMIN:
+        return "el administrador"
+    return normalizar_nombre(nombre) or SIN_NOMBRE
+
+
+def a_quien_es(contraparte: str, nombre: str | None) -> str:
+    """Lo mismo con la "a" ya puesta, para las frases: "a la quesera", "al administrador"
+    (la "a" y el "el" se juntan), "a Yojan"."""
+    if contraparte == CONTRAPARTE_ADMIN:
+        return "al administrador"
+    return f"a {quien_es(contraparte, nombre)}"
 
 
 # --------------------------------------------------------------------- el servicio
@@ -448,9 +463,9 @@ def sin_dejar_deudas_en_negativo(
         for llave, deuda in _saldos(repo.hechos(None, vid)).items():
             previo = antes[vid][llave].saldo if llave in antes[vid] else CERO
             if deuda.saldo < min(previo, CERO):
-                quien = quien_es(deuda.contraparte, deuda.nombre)
+                quien = a_quien_es(deuda.contraparte, deuda.nombre)
                 raise BusinessError(
-                    f"No se puede hacer este cambio: a {quien} la turbo ya le pagó "
+                    f"No se puede hacer este cambio: {quien} la turbo ya le pagó "
                     f"{pesos(deuda.pagado)} y, sin esto, solo le quedaría debiendo "
                     f"{pesos(deuda.prestado + deuda.gastos_pagados)}. Elimine primero "
                     "los pagos que sobren"
@@ -492,15 +507,15 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
     def _exigir_que_se_deba(self, data: dict[str, Any]) -> None:
         """Un pago no puede superar lo que la turbo debe: pagar de más no es devolver
         una deuda, es otra cosa (un retiro o un aporte) y se registra como tal."""
-        quien = quien_es(data["contraparte"], data["contraparte_nombre"])
+        quien = a_quien_es(data["contraparte"], data["contraparte_nombre"])
         saldo = self._caja().deuda_con(
             data["vehiculo_id"], data["contraparte"], data["contraparte_nombre"]
         )
         if saldo <= CERO:
-            raise BusinessError(f"La turbo no le debe nada a {quien}")
+            raise BusinessError(f"La turbo no le debe nada {quien}")
         if Decimal(data["valor"]) > saldo:
             raise BusinessError(
-                f"El pago ({pesos(data['valor'])}) supera lo que la turbo le debe a "
+                f"El pago ({pesos(data['valor'])}) supera lo que la turbo le debe "
                 f"{quien} ({pesos(saldo)})"
             )
 
@@ -510,11 +525,11 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
         if obj.tipo != MOV_PRESTAMO:
             return
         bloquear_cuenta(self.db, self.ctx, [obj.vehiculo_id])
-        quien = quien_es(obj.contraparte, obj.contraparte_nombre)
+        quien = a_quien_es(obj.contraparte, obj.contraparte_nombre)
         saldo = self._caja().deuda_con(obj.vehiculo_id, obj.contraparte, obj.contraparte_nombre)
         if saldo - Decimal(obj.valor) < CERO:
             raise BusinessError(
-                f"No se puede eliminar este préstamo: la turbo debe hoy {pesos(saldo)} a "
+                f"No se puede eliminar este préstamo: la turbo debe hoy {pesos(saldo)} "
                 f"{quien}, menos que el préstamo ({pesos(obj.valor)}), porque ya hay pagos. "
                 "Elimine primero los pagos que sobren"
             )

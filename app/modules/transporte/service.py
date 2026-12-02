@@ -269,17 +269,36 @@ class ViajeService(BaseService[Viaje]):
                 ):
                     abono.fecha = viaje.fecha_salida
 
+    # Lo fija `eliminar` mientras dura un borrado confirmado "con sus abonos"; el resto del
+    # tiempo (y por omisión) un viaje con plata recibida NO se borra.
+    _eliminar_con_abonos = False
+
+    @staticmethod
+    def _cobrado_de(viaje: Viaje) -> Decimal:
+        return sum((Decimal(s.abonado) for s in viaje.servicios_vigentes), CERO)
+
     def validar_eliminar(self, obj: Viaje) -> None:
-        if any(Decimal(s.abonado) > CERO for s in obj.servicios_vigentes):
+        if not self._eliminar_con_abonos and self._cobrado_de(obj) > CERO:
             raise BusinessError(
-                "No se puede eliminar un viaje con abonos registrados; "
-                "elimine primero los abonos o anúlelo"
+                f"Este viaje tiene {pesos(self._cobrado_de(obj))} cobrados en abonos: es plata "
+                "recibida y no se borra por descuido. Elimine primero los abonos, o elimine "
+                "el viaje confirmando que se borran también sus abonos"
             )
 
-    def eliminar(self, entity_id: uuid.UUID) -> None:
+    def eliminar(self, entity_id: uuid.UUID, con_abonos: bool = False) -> None:
+        """Borra el viaje (queda inactivo, no se pierde de la base). Con abonos solo si se
+        pide expresamente (`con_abonos`): ese cobro deja de contar en la caja y en la cartera,
+        porque todo lo de plata ignora los viajes borrados, y queda anotado en la auditoría."""
         viaje = self.repo.get_or_fail(entity_id)
-        with self._cuidar_deudas(viaje):
-            super().eliminar(entity_id)
+        cobrado = self._cobrado_de(viaje)
+        self._eliminar_con_abonos = con_abonos
+        try:
+            with self._cuidar_deudas(viaje):
+                super().eliminar(entity_id)
+        finally:
+            self._eliminar_con_abonos = False
+        if con_abonos and cobrado > CERO:
+            self._audit("editar", viaje.id, None, {"eliminado_con_abonos_por": float(cobrado)})
 
     def _cuidar_deudas(self, viaje: Viaje) -> AbstractContextManager[None]:
         """Anular o borrar el viaje saca de la cuenta los gastos que puso el chofer o la

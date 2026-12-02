@@ -65,7 +65,11 @@ TIPOS_CON_DEUDA = (MOV_PRESTAMO, MOV_PAGO)
 
 CONTRAPARTE_QUESERA = "quesera"
 CONTRAPARTE_CONDUCTOR = "conductor"
-CONTRAPARTES = (CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR)
+# El administrador del negocio, cuando presta de su bolsillo: una sola cuenta, sin nombre (como la
+# quesera). Se guarda "admin" y no "administrador" porque la columna es de 10 caracteres y la
+# migración que la creó ya está aplicada en producción: no hace falta tocar el esquema.
+CONTRAPARTE_ADMIN = "admin"
+CONTRAPARTES = (CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR, CONTRAPARTE_ADMIN)
 
 # Categorías de gasto del vehículo. NO incluyen los documentos legales a
 # propósito: el SOAT y compañía tienen tabla propia y suman en el resumen como
