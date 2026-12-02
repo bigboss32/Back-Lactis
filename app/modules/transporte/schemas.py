@@ -1,11 +1,11 @@
 import uuid
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
-from app.common.schemas import BaseSchema, TenantRead
+from app.common.schemas import BaseSchema, TenantRead, a_dos_decimales
 
 Sentido = Literal["ida", "regreso"]
 TipoCobro = Literal["por_kilo", "precio_fijo"]
@@ -21,6 +21,9 @@ CategoriaGastoVehiculo = Literal[
 ]
 TipoDocumento = Literal["soat", "tecnomecanica", "seguro", "impuesto", "otro"]
 TipoMantenimiento = Literal["preventivo", "correctivo"]
+# Quién puso la plata de un egreso: la caja de la turbo (lo de siempre), el chofer
+# de su bolsillo o la quesera directamente. Ver `PagadoPorMixin`.
+Pagador = Literal["caja", "conductor", "quesera"]
 
 
 # ------------------------------------------------------------------ vehículos
@@ -63,9 +66,20 @@ class VehiculoRead(TenantRead):
 
 
 # --------------------------------------------------------------------- abonos
+# El abono entra con los dos decimales de la columna (Numeric(14, 2)): con más, la base
+# guarda el redondeado pero la cartera y la caja sumarían el crudo, y las cuentas
+# quedarían unos centavos desfasadas según el motor. Ver `a_dos_decimales`. El `Field`
+# va ANTES del `BeforeValidator` a propósito (lo explica ese docstring).
+ValorDeAbono = Annotated[
+    Decimal,
+    Field(gt=0, max_digits=14, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+
+
 class AbonoFleteCreate(BaseSchema):
     fecha: date
-    valor: Decimal = Field(gt=0)
+    valor: ValorDeAbono
     metodo: str = Field(default="efectivo", max_length=30)
     referencia: str | None = Field(default=None, max_length=100)
     observaciones: str | None = Field(default=None, max_length=300)
@@ -184,6 +198,14 @@ class ViajeRead(TenantRead):
     total_gastos_viaje: Decimal
     utilidad: Decimal
     saldo_cartera: Decimal
+    # La plata del viaje, en efectivo: lo cobrado de verdad y de quién salió cada
+    # gasto. total_gastos_viaje = pago_conductor + gastos_pagados_caja +
+    # puesto_por_conductor + puesto_por_quesera.
+    total_cobrado: Decimal
+    gastos_pagados_caja: Decimal
+    puesto_por_conductor: Decimal
+    puesto_por_quesera: Decimal
+    caja_del_viaje: Decimal
 
 
 # --------------------------------------------------------- gastos del vehículo
@@ -195,6 +217,10 @@ class ViajeGastoCreate(BaseSchema):
     concepto: str | None = Field(default=None, max_length=200)
     valor: Decimal = Field(gt=0)
     odometro: Decimal | None = Field(default=None, ge=0)
+    pagado_por: Pagador = "caja"
+    # Solo si pagó el chofer. En un gasto de viaje, sin nombre se toma el conductor
+    # del viaje; en uno general (o sin conductor en el viaje) el nombre es obligatorio.
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class VehiculoGastoCreate(ViajeGastoCreate):
@@ -210,6 +236,8 @@ class VehiculoGastoUpdate(BaseSchema):
     concepto: str | None = Field(default=None, max_length=200)
     valor: Decimal | None = Field(default=None, gt=0)
     odometro: Decimal | None = Field(default=None, ge=0)
+    pagado_por: Pagador | None = None
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class VehiculoGastoRead(TenantRead):
@@ -221,6 +249,8 @@ class VehiculoGastoRead(TenantRead):
     valor: Decimal
     odometro: Decimal | None
     adjunto_url: str | None
+    pagado_por: str
+    pagado_por_nombre: str | None
 
 
 class ViajeDetalleRead(ViajeRead):
@@ -244,6 +274,8 @@ class MantenimientoCreate(BaseSchema):
     valor: Decimal = Field(default=Decimal("0"), ge=0)
     proximo_odometro: Decimal | None = Field(default=None, ge=0)
     proxima_fecha: date | None = None
+    pagado_por: Pagador = "caja"
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class MantenimientoUpdate(BaseSchema):
@@ -256,6 +288,8 @@ class MantenimientoUpdate(BaseSchema):
     valor: Decimal | None = Field(default=None, ge=0)
     proximo_odometro: Decimal | None = Field(default=None, ge=0)
     proxima_fecha: date | None = None
+    pagado_por: Pagador | None = None
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class MantenimientoRead(TenantRead):
@@ -269,6 +303,8 @@ class MantenimientoRead(TenantRead):
     proximo_odometro: Decimal | None
     proxima_fecha: date | None
     adjunto_url: str | None
+    pagado_por: str
+    pagado_por_nombre: str | None
 
 
 # ------------------------------------------------------------------ documentos
@@ -283,6 +319,8 @@ class DocumentoCreate(BaseSchema):
     fecha_expedicion: date | None = None
     fecha_vencimiento: date
     valor: Decimal = Field(default=Decimal("0"), ge=0)
+    pagado_por: Pagador = "caja"
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class DocumentoUpdate(BaseSchema):
@@ -293,6 +331,8 @@ class DocumentoUpdate(BaseSchema):
     fecha_expedicion: date | None = None
     fecha_vencimiento: date | None = None
     valor: Decimal | None = Field(default=None, ge=0)
+    pagado_por: Pagador | None = None
+    pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
 class DocumentoRead(TenantRead):
@@ -304,6 +344,8 @@ class DocumentoRead(TenantRead):
     fecha_vencimiento: date
     valor: Decimal
     adjunto_url: str | None
+    pagado_por: str
+    pagado_por_nombre: str | None
 
 
 # -------------------------------------------------------------------- cartera

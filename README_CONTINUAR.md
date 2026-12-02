@@ -5,6 +5,7 @@
 
 ## En una mirada
 
+- **Lo más reciente (02/12/2026, SIN COMMIT): caja y deudas de la turbo**, en la rama `feat/caja-y-deudas-de-la-turbo` de los dos repos. Préstamos a la turbo, lo que el chofer puso de su bolsillo y hay que reintegrar, pantalla de caja con gráficas y un resumen de transporte con más profundidad. Trae una migración nueva (`b3f7c1e9a5d2`): primero el backend. Ver la sección "Caja y deudas de la turbo" abajo; lo demás de esta nota es de las vueltas anteriores.
 - **La revisión final (vuelta 5, 30/09–04/10/2026) ya está en `main` y en producción.** Encontró 15 defectos confirmados y 10 menores, uno de ellos **crítico** (C0, abajo). Todos quedaron arreglados con prueba, salvo una decisión del dueño (L8).
 - **La vuelta 6 (04/10/2026) ya está en `main` y en producción** (subida el 07/10/2026 a pedido del usuario: back `c584694`, front `2cb59f4`; primero el backend, y solo cuando Render ya mostraba `/precios` en su `openapi.json`, el frontend; Cloudflare sirve archivos idénticos byte a byte a los del build local). Ver la sección "Vuelta 6" abajo.
 - **Las tres consultas de solo lectura en Render siguen pendientes** (sección "Lo que falta", punto 1), y falta que el usuario pruebe la grilla con el lápiz S Pen en la tablet. A quien tenga Lactis abierto hay que pedirle Ctrl+F5.
@@ -220,6 +221,40 @@ Con el árbol de trabajo igual a `HEAD` hay que pasarle `--antes` (si no, las do
 - **El aviso no empuja a la casilla:** en pantallas anchas (≥1440 px) las casillas van a la derecha de la quincena; el aviso, con su texto largo, hacía crecer el bloque de 484 a 864 px, ya no cabía en el renglón y la casilla que se estaba tecleando saltaba de renglón. Medido en un navegador real y arreglado con `width: 0; min-width: 100%` en `.aviso-al-reves`.
 - **Revisión, dos rondas.** (1) Cuatro lentes de solo lectura con un escéptico por hallazgo y una ronda de mutación: texto ilegible, 360 px, pruebas flojas. (2) Tres lentes nuevas (comportamiento real del datepicker leyendo las fuentes de Material, máquina de estados y consumidores, UX y accesibilidad) con escépticos, y cuatro agentes de mutación en copias aisladas: 22 mutantes en cada frontend (17 y 12 muertos); sobrevivieron 14, ninguno equivalente, y cada uno tiene ahora su prueba (el orden de `errorCarga`/turnos frente a la salida temprana del rango malo, el respiro de 300 ms que con 150 ms también pasaba, `fechasIlegibles` que con `!== null` mostraba dos mensajes, la X solo donde hay algo que quitar, `role="alert"` en el aviso de «Hasta», etc.). 8 hallazgos confirmados y arreglados (años de 3 o 5 dígitos, tabla y paginador, tooltip, `aria-label`, salto del aviso; el de las fechas escritas mes/día queda como la deuda de abajo) y 6 refutados.
 
+## Caja y deudas de la turbo (02/12/2026, SIN COMMIT, rama `feat/caja-y-deudas-de-la-turbo` en los dos repos)
+
+**Lo que pidió el dueño** (sobre `/transporte/viajes`): llevar el control de la turbo cuando "a veces no ha generado suficiente caja y toca prestarle" y "a veces el chofer pone de su bolsillo y se le tiene que regresar"; un dashboard de transporte con más profundidad; y gráficas para controlar la turbo. **Nada de esto está commiteado, subido ni desplegado**: falta que el dueño lo pruebe y decida. Orden de despliegue cuando llegue: **primero el backend** (la migración nueva) y solo después el frontend.
+
+**La idea central, para no perderse:** la caja y las deudas **no se guardan en ninguna columna**. Se reconstruyen sumando una única lista de "hechos" (`caja_repository.py::Hecho`): cobros de fletes, egresos (gastos, pago del conductor, mantenimientos, documentos) y movimientos de la cuenta. Caja, deudas, flujo del período y gráficas salen de la MISMA lista, así que todo desglose suma exacto la cifra grande (la regla de oro) y no hay saldo que migrar.
+
+```
+caja       = cobros + préstamos + aportes − egresos pagados por la caja − pagos − retiros
+deuda(c)   = préstamos de c + gastos que c puso de su bolsillo − pagos a c      (c = la quesera o un chofer por nombre)
+posición   = caja + por cobrar − deuda total
+```
+
+### Backend (`Back-Lactis`)
+
+- **Migración `b3f7c1e9a5d2`** (hija de `e4a8c1f7b2d9`), nada destructivo: `pagado_por` (NOT NULL, `server_default 'caja'`, así todo lo viejo sigue siendo "salió de la caja") y `pagado_por_nombre` en `vehiculo_gastos`, `vehiculo_mantenimientos` y `vehiculo_documentos`; y la tabla nueva `transporte_movimientos` (nace vacía). **Solo se probó en SQLite** (`tests/test_transporte_caja_migracion.py`: sube, baja, sube de nuevo, conserva lo viejo); en Postgres no se ha corrido: antes de desplegar conviene un `alembic upgrade head` contra una copia.
+- **Endpoints nuevos** (`caja_router.py`, bajo `/api/v1/transporte`): `GET /caja?desde&hasta&vehiculo_id` (caja inicial/final, entradas, salidas, egresos por pagador, serie para gráficas con granularidad automática día ≤45 días / semana ≤200 / mes), `GET /caja/estado?hasta` (caja, deudas por contraparte, por cobrar, posición), `GET|POST /caja/movimientos` y `DELETE /caja/movimientos/{id}`, `GET /analisis?desde&hasta` (viajes y clientes). Permisos `transporte:*` de siempre: el Auxiliar registra pero no borra plata; Consulta solo mira; Reventa no entra.
+- **Archivos:** `caja_repository.py` (hechos), `caja_service.py` (cálculos, movimientos, guardas), `caja_schemas.py`, `analisis_service.py`, `caja_router.py`; cambios en `models.py` (`PagadoPorMixin`, `MovimientoTurbo`), `schemas.py`, `service.py` y `main.py`.
+- **Supuestos que el dueño debe confirmar** (están también escritos en la pantalla): (1) lo que no se marca como pagado por el chofer o la quesera salió de la caja; (2) el pago del conductor sale de la caja el día de salida del viaje; (3) los documentos cuentan por su fecha de expedición; (4) el queso propio (interno) no mueve plata; (5) un pago no puede superar lo que se debe (si se pasó, se registra como retiro o aporte); (6) un saldo negativo se muestra como "pagó de más"; (7) los movimientos no se editan: se borra y se vuelve a registrar; (8) aporte y retiro son siempre con la quesera.
+- **Reglas que protegen la cuenta** (salieron de una revisión independiente; cada una tiene su prueba, verificada con mutación): la deuda **nunca queda en negativo** — no se borra ni se achica un gasto/mantenimiento/documento que puso el chofer o la quesera si ya se les pagó, ni se anula o borra el viaje que lo tiene, ni se borra el préstamo ya pagado (`sin_dejar_deudas_en_negativo`, con la fila del vehículo tomada `FOR UPDATE` para que dos pagos simultáneos no pasen los dos la guardia); un vehículo con gastos pagados por otro no se elimina; un documento pagado por otro **exige** fecha de expedición (sin ella desaparecería de la cuenta); los nombres de chofer se comparan en NFC, sin mayúsculas ni espacios de sobra; fechas fuera de 1900–2100 dan 422 (9999-12-31 daba 500); el abono se redondea a 2 decimales; el pago de contado sigue la fecha de salida si la corrigen; la plata en cero sale `"0.00"`.
+
+### Frontend (`Front-Lactis`)
+
+- **Pantalla nueva `/transporte/caja`** (`caja-turbo.page.ts`): caja y deudas al corte, flujo del período (con el cuadro «¿Quién puso la plata de los gastos?»), gráficas de «Caja de la turbo y lo que debe», «Entradas y salidas de la caja» y egresos por rubro, deudas por contraparte con "Pagar" y "Reintegrar", lista de movimientos con filtros, registrar préstamo/pago/aporte/retiro (`movimiento-form.dialog.ts`). Lógica pura y sus pruebas en `caja-calculos.ts`.
+- **Lista de viajes** (`/transporte/viajes`): franja con caja / debe / por cobrar al día de hoy, columna "Cobrado", chips de quién pagó, botones "Registrar préstamo" y "Pagar deuda". **Detalle del viaje:** tarjeta "Plata del viaje" y "Reintegrar al chofer" (solo si de verdad se le debe). **Resumen** (`/transporte/resumen`): tarjetas, 6 indicadores, gráficas de utilidad por viaje, por ruta y por cliente, y tabla de clientes.
+- **Formularios de gasto, mantenimiento y documento:** "¿Quién puso la plata?" (`pagador-campos.ts`); en el documento, la fecha de expedición se vuelve obligatoria si paga otro.
+- **Pendiente heredado, no es de esta vuelta:** una fecha escrita a mano en un filtro se lee mes/día/año ("1/10/2026" sale 10 de enero); elegir del calendario no tiene el problema.
+
+### Cómo se verificó
+
+- **Cifras a mano** (el escenario está en el encabezado de `tests/test_transporte_caja.py`: caja $110.000, deuda $520.000, por cobrar $40.000, posición −$370.000), contra la API real con datos sembrados y mirando la pantalla en un navegador.
+- **Revisión independiente** (un agente que solo leyó el código y reprodujo): 9 hallazgos, todos corregidos con prueba; las pruebas nuevas se comprobaron quitando cada arreglo y viendo que fallan.
+- Resultados: ver "Cómo verificar" abajo. Las 6 pruebas de fotos HEIC de iPhone (`test_compresion_soportes`, `test_liquidacion_soportes_de_pago`, `test_reventa_adjuntos`) fallan **solo en este equipo** porque Windows (Control de aplicaciones) bloquea la DLL `_pillow_heif`; no tienen relación con este trabajo.
+- **Cuidado al fusionar:** otra sesión del mismo usuario tiene trabajo de transporte sin commit en otro árbol (`credito-ocasional-fletes`) que toca los mismos `models.py`, `schemas.py`, `service.py`, `repository.py` y pruebas: habrá que fusionar a mano, y la migración tendría que quedar en una sola cadena de `down_revision`.
+
 ## Cómo verificar
 
 Montar el entorno (el equipo se formateó; esto se hizo el 30/09/2026):
@@ -245,7 +280,11 @@ npx ng build
 npx ng test --watch=false --browsers=ChromeHeadless
 ```
 
-Resultado el 12/10/2026 (vuelta 6 + candados + anticipos + Desde/Hasta), sin excluir nada:
+Resultado el 02/12/2026 (caja y deudas de la turbo, rama `feat/caja-y-deudas-de-la-turbo`), sin excluir nada:
+- **Backend, suite completa** (`DIFERENCIAL_SALIDA=<temp> pytest -n 16`, ~4 min; sin `-n 16` son ~50): **3.130 pasan, 6 fallan** (3.136 + 22 skipped + 16 xfailed). Las 6 son las fotos HEIC de iPhone (`_pillow_heif`), que **Windows bloquea en este equipo** ("Una directiva de Control de aplicaciones bloqueó este archivo"); no se tocó nada de eso y en producción (Linux) no pasa. Las pruebas nuevas son `tests/test_transporte_caja.py` (51) y `tests/test_transporte_caja_migracion.py` (6).
+- **Frontend:** compila limpio y **sin avisos**; **1.113 specs, 0 fallan**.
+
+Resultado anterior, el 12/10/2026 (vuelta 6 + candados + anticipos + Desde/Hasta), sin excluir nada:
 - **Backend, suite completa:** **3.072 pasan, 0 fallan**, 22 skipped y 16 xfailed (los mismos de siempre). La advertencia de `DecompressionBombWarning` es de pruebas de soportes y es intencional. Eran 3.004 al subir la vuelta 6 y 2.968 al terminar la vuelta 5.
 - **Frontend:** compila limpio y **sin avisos** (el presupuesto de estilos por componente quedó en 12 kB). **949 specs, 0 fallan** (eran 863 al subir la vuelta 6 y 589 al terminar la vuelta 5; los nuevos son los de Desde/Hasta).
 

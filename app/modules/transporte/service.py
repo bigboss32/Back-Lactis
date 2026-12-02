@@ -3,16 +3,23 @@ cartera con abonos por servicio, gastos del vehículo, mantenimientos y
 documentos legales con alertas. Libro independiente de contabilidad.
 """
 import uuid
+from contextlib import AbstractContextManager, nullcontext
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from fastapi import UploadFile
+from sqlalchemy import select
 
 from app.common.service import BaseService, serialize_entity
 from app.core.exceptions import BusinessError, ConflictError, NotFoundError
 from app.core.pagination import PageParams
 from app.modules.clientes.repository import ClienteRepository
+from app.modules.transporte.caja_repository import HECHO_EGRESO, CajaRepository
+from app.modules.transporte.caja_service import (
+    normalizar_nombre,
+    sin_dejar_deudas_en_negativo,
+)
 from app.modules.transporte.models import (
     COBRO_POR_KILO,
     ESTADO_SERVICIO_ANULADA,
@@ -24,7 +31,10 @@ from app.modules.transporte.models import (
     ESTADO_VIAJE_EN_CURSO,
     ESTADO_VIAJE_FINALIZADO,
     METODO_EFECTIVO,
+    PAGADOR_CAJA,
+    PAGADOR_CONDUCTOR,
     AbonoFlete,
+    MovimientoTurbo,
     Vehiculo,
     VehiculoDocumento,
     VehiculoGasto,
@@ -56,12 +66,67 @@ from app.utils.files import save_upload
 
 CERO = Decimal("0")
 DOS_DECIMALES = Decimal("0.01")
+# Lo que dice el abono que se crea solo cuando un servicio se registra pagado de contado.
+# Es también cómo se lo reconoce si después corrigen la fecha de salida del viaje.
+OBSERVACION_PAGO_DE_CONTADO = "Pago de contado"
 
 
 def _estado_pago(valor_total: Decimal, abonado: Decimal) -> str:
     if abonado <= CERO:
         return ESTADO_SERVICIO_PENDIENTE
     return ESTADO_SERVICIO_PAGADA if abonado >= valor_total else ESTADO_SERVICIO_PARCIAL
+
+
+def _resolver_pagador(
+    data: dict[str, Any],
+    actual: Any = None,
+    conductor_del_viaje: str | None = None,
+) -> None:
+    """Deja en `data` quién puso la plata de un egreso, ya validado y normalizado.
+
+    Sin `actual` (crear) lo no dicho es 'caja'. Con `actual` (editar) lo no dicho
+    conserva lo guardado, y si la edición no toca ninguno de los dos campos no se
+    mete nada: un cliente que no sabe de esto no puede borrar el pagador por descuido.
+
+    Si pagó el chofer hace falta su nombre (de ahí se sabe a quién se le debe): el que
+    escriban, o el conductor del viaje cuando el gasto es de un viaje. Si pagó la caja
+    o la quesera, el nombre no aplica y se limpia.
+    """
+    if actual is not None and "pagado_por" not in data and "pagado_por_nombre" not in data:
+        return
+    pagador = data.get("pagado_por") if "pagado_por" in data else (
+        actual.pagado_por if actual is not None else PAGADOR_CAJA
+    )
+    pagador = pagador or PAGADOR_CAJA
+    if pagador == PAGADOR_CONDUCTOR:
+        nombre = data.get("pagado_por_nombre") if "pagado_por_nombre" in data else (
+            actual.pagado_por_nombre if actual is not None else None
+        )
+        nombre = normalizar_nombre(nombre) or normalizar_nombre(conductor_del_viaje)
+        if not nombre:
+            raise BusinessError(
+                "Escriba el nombre del chofer que puso la plata: así se sabe a quién se le debe"
+            )
+        data["pagado_por_nombre"] = nombre
+    else:
+        data["pagado_por_nombre"] = None
+    data["pagado_por"] = pagador
+
+
+def _puso_otro(egreso: Any) -> bool:
+    """El egreso lo pagó el chofer o la quesera (y por eso la turbo les debe)."""
+    return (egreso.pagado_por or PAGADOR_CAJA) != PAGADOR_CAJA
+
+
+def _cuidar_deuda(
+    db, ctx, egreso: Any, *vehiculo_ids: uuid.UUID | None
+) -> AbstractContextManager[None]:
+    """Cambiar o borrar un egreso que puso otro puede dejar a la turbo habiéndole pagado
+    de más: se vigila (ver `sin_dejar_deudas_en_negativo`). Uno pagado por la caja no
+    toca ninguna deuda, y ahí no se gasta ni una consulta."""
+    if not _puso_otro(egreso):
+        return nullcontext()
+    return sin_dejar_deudas_en_negativo(db, ctx, egreso.vehiculo_id, *vehiculo_ids)
 
 
 def _actualizar_odometro(vehiculo: Vehiculo, odometro: Decimal | None) -> None:
@@ -105,6 +170,31 @@ class VehiculoService(BaseService[Vehiculo]):
         ):
             raise BusinessError(
                 "No se puede eliminar un vehículo con viajes registrados"
+            )
+        if self.db.scalar(
+            select(MovimientoTurbo.id)
+            .where(
+                MovimientoTurbo.empresa_id == self.ctx.empresa_id,
+                MovimientoTurbo.vehiculo_id == obj.id,
+                MovimientoTurbo.deleted_at.is_(None),
+            )
+            .limit(1)
+        ):
+            raise BusinessError(
+                "No se puede eliminar un vehículo con préstamos o pagos en su cuenta; "
+                "elimine primero esos movimientos"
+            )
+        # Un gasto general (sin viaje) que puso el chofer o la quesera es plata que la
+        # turbo les debe: borrar el vehículo la haría desaparecer de la cuenta del
+        # vehículo pero NO de la cuenta general, y nadie sabría por qué no cuadra.
+        if any(
+            hecho.tipo == HECHO_EGRESO and hecho.pagador != PAGADOR_CAJA
+            for hecho in CajaRepository(self.db, self.ctx.empresa_id).hechos(None, obj.id)
+        ):
+            raise BusinessError(
+                "No se puede eliminar un vehículo con gastos, mantenimientos o documentos "
+                "que pagó el chofer o la quesera: la turbo les debe esa plata. "
+                "Elimine primero esos registros"
             )
 
 
@@ -157,7 +247,27 @@ class ViajeService(BaseService[Viaje]):
             data["odometro_salida"] if "odometro_salida" in data else viaje.odometro_salida,
             data["odometro_regreso"] if "odometro_regreso" in data else viaje.odometro_regreso,
         )
-        return super().actualizar(entity_id, data)
+        salida_anterior = viaje.fecha_salida
+        viaje = super().actualizar(entity_id, data)
+        if viaje.fecha_salida != salida_anterior:
+            self._mover_pagos_de_contado(viaje, salida_anterior)
+        return viaje
+
+    @staticmethod
+    def _mover_pagos_de_contado(viaje: Viaje, salida_anterior: date) -> None:
+        """El pago de contado se registra el día que sale el viaje: si corrigen esa
+        fecha, el cobro se va con ella. Sin esto la plata de la caja quedaba en el día
+        equivocado (el flete se cobró el día que salió, no el que se había digitado mal).
+        Solo se mueven los pagos de contado que seguían en la fecha vieja: un abono
+        digitado a mano por otra fecha se respeta."""
+        for servicio in viaje.servicios_vigentes:
+            for abono in servicio.abonos:
+                if (
+                    abono.observaciones == OBSERVACION_PAGO_DE_CONTADO
+                    and abono.fecha == salida_anterior
+                    and abono.deleted_at is None
+                ):
+                    abono.fecha = viaje.fecha_salida
 
     def validar_eliminar(self, obj: Viaje) -> None:
         if any(Decimal(s.abonado) > CERO for s in obj.servicios_vigentes):
@@ -165,6 +275,18 @@ class ViajeService(BaseService[Viaje]):
                 "No se puede eliminar un viaje con abonos registrados; "
                 "elimine primero los abonos o anúlelo"
             )
+
+    def eliminar(self, entity_id: uuid.UUID) -> None:
+        viaje = self.repo.get_or_fail(entity_id)
+        with self._cuidar_deudas(viaje):
+            super().eliminar(entity_id)
+
+    def _cuidar_deudas(self, viaje: Viaje) -> AbstractContextManager[None]:
+        """Anular o borrar el viaje saca de la cuenta los gastos que puso el chofer o la
+        quesera: si ya se les había pagado, la deuda quedaría en negativo."""
+        if any(_puso_otro(g) for g in viaje.gastos_vigentes):
+            return sin_dejar_deudas_en_negativo(self.db, self.ctx, viaje.vehiculo_id)
+        return nullcontext()
 
     def finalizar(self, viaje_id: uuid.UUID, payload: Any) -> Viaje:
         viaje = self.repo.get_or_fail(viaje_id)
@@ -207,13 +329,14 @@ class ViajeService(BaseService[Viaje]):
         if any(Decimal(s.abonado) > CERO for s in viaje.servicios_vigentes):
             raise BusinessError("No se puede anular un viaje con abonos registrados")
         antes = {"estado": viaje.estado}
-        for servicio in viaje.servicios_vigentes:
-            if servicio.estado != ESTADO_SERVICIO_ANULADA:
-                servicio.estado = ESTADO_SERVICIO_ANULADA
-                servicio.updated_by = self.ctx.user_id
-        viaje.estado = ESTADO_VIAJE_ANULADO
-        viaje.updated_by = self.ctx.user_id
-        self.db.flush()
+        with self._cuidar_deudas(viaje):
+            for servicio in viaje.servicios_vigentes:
+                if servicio.estado != ESTADO_SERVICIO_ANULADA:
+                    servicio.estado = ESTADO_SERVICIO_ANULADA
+                    servicio.updated_by = self.ctx.user_id
+            viaje.estado = ESTADO_VIAJE_ANULADO
+            viaje.updated_by = self.ctx.user_id
+            self.db.flush()
         self._audit("editar", viaje.id, antes, {"estado": viaje.estado})
         return viaje
 
@@ -359,7 +482,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             servicio.abonos.append(
                 AbonoFlete(
                     fecha=viaje.fecha_salida, valor=servicio.valor_total,
-                    metodo=METODO_EFECTIVO, observaciones="Pago de contado",
+                    metodo=METODO_EFECTIVO, observaciones=OBSERVACION_PAGO_DE_CONTADO,
                     created_by=self.ctx.user_id,
                 )
             )
@@ -525,9 +648,18 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
                 raise BusinessError("El gasto debe ser del mismo vehículo del viaje")
         return vehiculo
 
+    def _conductor_de(self, viaje_id: uuid.UUID | None) -> str | None:
+        """El conductor del viaje del gasto: es quien se supone que puso la plata si
+        el gasto es de un viaje y no dijeron otro nombre."""
+        if viaje_id is None:
+            return None
+        viaje = ViajeRepository(self.db, self.ctx.empresa_id).get(viaje_id)
+        return viaje.conductor_nombre if viaje is not None else None
+
     def crear(self, payload: Any) -> VehiculoGasto:
         data = payload.model_dump(exclude_unset=True)
         vehiculo = self._validar_relaciones(data)
+        _resolver_pagador(data, conductor_del_viaje=self._conductor_de(data.get("viaje_id")))
         gasto = super().crear(data)
         _actualizar_odometro(vehiculo, gasto.odometro)
         return gasto
@@ -539,6 +671,7 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
         data["viaje_id"] = viaje.id
         data["vehiculo_id"] = viaje.vehiculo_id
         vehiculo = self._validar_relaciones(data)
+        _resolver_pagador(data, conductor_del_viaje=viaje.conductor_nombre)
         gasto = super().crear(data)
         _actualizar_odometro(vehiculo, gasto.odometro)
         return gasto
@@ -548,12 +681,24 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
         self._viaje_modificable(actual.viaje_id)
         data = payload.model_dump(exclude_unset=True) if not isinstance(payload, dict) else dict(payload)
         vehiculo = self._validar_relaciones(data, actual)
-        gasto = super().actualizar(entity_id, data)
+        _resolver_pagador(
+            data, actual,
+            conductor_del_viaje=self._conductor_de(
+                data["viaje_id"] if "viaje_id" in data else actual.viaje_id
+            ),
+        )
+        with _cuidar_deuda(self.db, self.ctx, actual, data.get("vehiculo_id")):
+            gasto = super().actualizar(entity_id, data)
         _actualizar_odometro(vehiculo, gasto.odometro)
         return gasto
 
     def validar_eliminar(self, obj: VehiculoGasto) -> None:
         self._viaje_modificable(obj.viaje_id)
+
+    def eliminar(self, entity_id: uuid.UUID) -> None:
+        gasto = self.repo.get_or_fail(entity_id)
+        with _cuidar_deuda(self.db, self.ctx, gasto):
+            super().eliminar(entity_id)
 
     def listar_de_viaje(self, viaje_id: uuid.UUID) -> list[VehiculoGasto]:
         viaje = ViajeRepository(self.db, self.ctx.empresa_id).get_or_fail(viaje_id)
@@ -598,6 +743,7 @@ class VehiculoMantenimientoService(BaseService[VehiculoMantenimiento]):
         vehiculo = VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(
             data["vehiculo_id"]
         )
+        _resolver_pagador(data)
         mantenimiento = super().crear(data)
         _actualizar_odometro(vehiculo, mantenimiento.odometro)
         return mantenimiento
@@ -608,9 +754,16 @@ class VehiculoMantenimientoService(BaseService[VehiculoMantenimiento]):
         vehiculo = VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(
             data.get("vehiculo_id") or actual.vehiculo_id
         )
-        mantenimiento = super().actualizar(entity_id, data)
+        _resolver_pagador(data, actual)
+        with _cuidar_deuda(self.db, self.ctx, actual, data.get("vehiculo_id")):
+            mantenimiento = super().actualizar(entity_id, data)
         _actualizar_odometro(vehiculo, mantenimiento.odometro)
         return mantenimiento
+
+    def eliminar(self, entity_id: uuid.UUID) -> None:
+        mantenimiento = self.repo.get_or_fail(entity_id)
+        with _cuidar_deuda(self.db, self.ctx, mantenimiento):
+            super().eliminar(entity_id)
 
     def listar_filtrado(
         self, params: PageParams, *, search: str | None = None,
@@ -653,7 +806,35 @@ class VehiculoDocumentoService(BaseService[VehiculoDocumento]):
         data = payload.model_dump(exclude_unset=True)
         VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(data["vehiculo_id"])
         self._validar_fechas(data.get("fecha_expedicion"), data.get("fecha_vencimiento"))
+        _resolver_pagador(data)
+        self._exigir_expedicion_si_pago_otro(data)
         return super().crear(data)
+
+    @staticmethod
+    def _exigir_expedicion_si_pago_otro(
+        data: dict[str, Any], actual: VehiculoDocumento | None = None
+    ) -> None:
+        """Un documento cuenta en la cuenta de la turbo el día de su EXPEDICIÓN; sin esa
+        fecha no tiene día y desaparece de la cuenta. Si lo pagó el chofer o la quesera
+        eso haría desaparecer una deuda en silencio, así que en ese caso la fecha es
+        obligatoria. (Uno pagado por la caja sin expedición sigue siendo válido: solo es
+        una alerta de vencimiento, y no mueve ninguna deuda.)"""
+
+        def vigente(campo: str) -> Any:
+            if campo in data:
+                return data[campo]
+            return getattr(actual, campo) if actual is not None else None
+
+        pagador = vigente("pagado_por") or PAGADOR_CAJA
+        if (
+            pagador != PAGADOR_CAJA
+            and Decimal(vigente("valor") or CERO) > CERO
+            and vigente("fecha_expedicion") is None
+        ):
+            raise BusinessError(
+                "Para anotar quién puso la plata de un documento hace falta su fecha de "
+                "expedición: de ahí se sabe cuándo se pagó"
+            )
 
     def actualizar(self, entity_id: uuid.UUID, payload: Any) -> VehiculoDocumento:
         actual = self.repo.get_or_fail(entity_id)
@@ -664,7 +845,15 @@ class VehiculoDocumentoService(BaseService[VehiculoDocumento]):
             data["fecha_expedicion"] if "fecha_expedicion" in data else actual.fecha_expedicion,
             data.get("fecha_vencimiento") or actual.fecha_vencimiento,
         )
-        return super().actualizar(entity_id, data)
+        _resolver_pagador(data, actual)
+        self._exigir_expedicion_si_pago_otro(data, actual)
+        with _cuidar_deuda(self.db, self.ctx, actual, data.get("vehiculo_id")):
+            return super().actualizar(entity_id, data)
+
+    def eliminar(self, entity_id: uuid.UUID) -> None:
+        documento = self.repo.get_or_fail(entity_id)
+        with _cuidar_deuda(self.db, self.ctx, documento):
+            super().eliminar(entity_id)
 
     def listar_filtrado(
         self, params: PageParams, *, search: str | None = None,

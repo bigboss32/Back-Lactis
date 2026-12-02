@@ -42,6 +42,31 @@ COBRO_PRECIO_FIJO = "precio_fijo"
 
 METODO_EFECTIVO = "efectivo"
 
+# QUIÉN PUSO LA PLATA de un egreso del vehículo (gasto, mantenimiento, documento).
+# "caja" es lo de siempre: salió del efectivo de la turbo. Los otros dos son plata
+# de otro: el chofer que pagó de su bolsillo o la quesera que pagó directo. El
+# egreso cuenta igual en la utilidad (el gasto existe, lo haya pagado quien lo
+# haya pagado), pero NO sale de la caja de la turbo: la turbo queda DEBIÉNDOLE a
+# quien lo puso, hasta que le pague (`MOV_PAGO`).
+PAGADOR_CAJA = "caja"
+PAGADOR_CONDUCTOR = "conductor"
+PAGADOR_QUESERA = "quesera"
+PAGADORES = (PAGADOR_CAJA, PAGADOR_CONDUCTOR, PAGADOR_QUESERA)
+
+# Movimientos de la cuenta de la turbo (plata que entra o sale de su caja sin ser
+# un flete ni un gasto): ver `MovimientoTurbo`.
+MOV_PRESTAMO = "prestamo"  # entra a la caja; la turbo queda debiendo
+MOV_PAGO = "pago"  # sale de la caja; baja lo que la turbo debe
+MOV_APORTE = "aporte"  # entra a la caja; NO se devuelve (no es deuda)
+MOV_RETIRO = "retiro"  # sale de la caja; utilidades que se lleva la quesera
+TIPOS_MOVIMIENTO = (MOV_PRESTAMO, MOV_PAGO, MOV_APORTE, MOV_RETIRO)
+# Los que mueven una deuda llevan contraparte; aporte y retiro son siempre de la quesera.
+TIPOS_CON_DEUDA = (MOV_PRESTAMO, MOV_PAGO)
+
+CONTRAPARTE_QUESERA = "quesera"
+CONTRAPARTE_CONDUCTOR = "conductor"
+CONTRAPARTES = (CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR)
+
 # Categorías de gasto del vehículo. NO incluyen los documentos legales a
 # propósito: el SOAT y compañía tienen tabla propia y suman en el resumen como
 # bucket aparte (`total_documentos`), así no se cuentan dos veces.
@@ -60,6 +85,19 @@ TIPOS_DOCUMENTO = ("soat", "tecnomecanica", "seguro", "impuesto", "otro")
 
 MANTENIMIENTO_PREVENTIVO = "preventivo"
 MANTENIMIENTO_CORRECTIVO = "correctivo"
+
+
+class PagadoPorMixin:
+    """Quién puso la plata de un egreso. Lo llevan los tres egresos del vehículo
+    (gasto, mantenimiento y documento): el default 'caja' deja TODO lo que ya
+    existía exactamente como estaba (salió de la caja de la turbo)."""
+
+    pagado_por: Mapped[str] = mapped_column(
+        String(10), default=PAGADOR_CAJA, server_default=PAGADOR_CAJA, nullable=False
+    )
+    # Solo cuando pagó el chofer: a quién se le debe. Es texto (los choferes no
+    # tienen directorio) y se agrupa sin mayúsculas ni espacios de sobra.
+    pagado_por_nombre: Mapped[str | None] = mapped_column(String(150))
 
 
 class Vehiculo(TenantMixin, AuditMixin, Base):
@@ -160,6 +198,45 @@ class Viaje(TenantMixin, AuditMixin, Base):
             CERO,
         )
 
+    # ------------------------------------------- la plata del viaje (caja vs. utilidad)
+    # La utilidad dice si el viaje fue buen negocio; esto dice qué pasó con el
+    # EFECTIVO: cuánto se cobró de verdad y de quién salió cada gasto. Los cuatro
+    # pedazos suman el total de gastos del viaje:
+    #   total_gastos_viaje = pago_conductor + gastos_pagados_caja
+    #                        + puesto_por_conductor + puesto_por_quesera
+    @property
+    def total_cobrado(self) -> Decimal:
+        """Plata que ya entró por los fletes de terceros (el queso propio no
+        entra: es un valor de referencia)."""
+        return sum(
+            (s.abonado for s in self.servicios_vigentes
+             if s.estado not in (ESTADO_SERVICIO_ANULADA, ESTADO_SERVICIO_INTERNO)),
+            CERO,
+        )
+
+    def _gastos_pagados_por(self, pagador: str) -> Decimal:
+        return sum((g.valor for g in self.gastos_vigentes if g.pagado_por == pagador), CERO)
+
+    @property
+    def gastos_pagados_caja(self) -> Decimal:
+        return self._gastos_pagados_por(PAGADOR_CAJA)
+
+    @property
+    def puesto_por_conductor(self) -> Decimal:
+        """Gastos del viaje que el chofer pagó de su bolsillo: la turbo se los debe."""
+        return self._gastos_pagados_por(PAGADOR_CONDUCTOR)
+
+    @property
+    def puesto_por_quesera(self) -> Decimal:
+        return self._gastos_pagados_por(PAGADOR_QUESERA)
+
+    @property
+    def caja_del_viaje(self) -> Decimal:
+        """Lo que el viaje le dejó (o le quitó) a la caja: lo cobrado menos lo que
+        salió de la caja (gastos pagados con ella y el pago del conductor). Puede
+        ser negativo aunque la utilidad sea buena: es el cobro que falta."""
+        return self.total_cobrado - self.gastos_pagados_caja - (self.pago_conductor or CERO)
+
     # Para las listas: la placa y el alias sin otra vuelta a la base (lazy joined)
     @property
     def vehiculo_placa(self) -> str | None:
@@ -229,7 +306,7 @@ class AbonoFlete(AuditMixin, Base):
     servicio: Mapped[ViajeServicio] = relationship(back_populates="abonos")
 
 
-class VehiculoGasto(TenantMixin, AuditMixin, Base):
+class VehiculoGasto(TenantMixin, AuditMixin, PagadoPorMixin, Base):
     """Gasto del vehículo: de un viaje (viaje_id) o general (viaje_id nulo)."""
 
     __tablename__ = "vehiculo_gastos"
@@ -246,7 +323,7 @@ class VehiculoGasto(TenantMixin, AuditMixin, Base):
     viaje: Mapped[Viaje | None] = relationship(back_populates="gastos")
 
 
-class VehiculoMantenimiento(TenantMixin, AuditMixin, Base):
+class VehiculoMantenimiento(TenantMixin, AuditMixin, PagadoPorMixin, Base):
     __tablename__ = "vehiculo_mantenimientos"
 
     vehiculo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vehiculos.id"), index=True)
@@ -266,7 +343,7 @@ class VehiculoMantenimiento(TenantMixin, AuditMixin, Base):
     vehiculo: Mapped[Vehiculo] = relationship(lazy="joined")
 
 
-class VehiculoDocumento(TenantMixin, AuditMixin, Base):
+class VehiculoDocumento(TenantMixin, AuditMixin, PagadoPorMixin, Base):
     """Documento legal del vehículo. La renovación es un registro NUEVO (el
     histórico se conserva); las alertas solo evalúan el de vencimiento más
     reciente por (vehículo, tipo) para no alertar eternamente por vigencias
@@ -286,3 +363,48 @@ class VehiculoDocumento(TenantMixin, AuditMixin, Base):
     adjunto_url: Mapped[str | None] = mapped_column(String(300))
 
     vehiculo: Mapped[Vehiculo] = relationship(lazy="joined")
+
+
+class MovimientoTurbo(TenantMixin, AuditMixin, Base):
+    """Plata que entra o sale de la caja de la turbo SIN ser un flete cobrado ni
+    un gasto: lo que le presta o le aporta la quesera, lo que la turbo devuelve,
+    lo que le reintegra al chofer y lo que la quesera se lleva en utilidades.
+
+    La caja y las deudas NO se guardan en ninguna columna: salen de sumar, junto
+    con los cobros y los egresos, todos los movimientos vivos (ver
+    `caja_service.py`). Por eso un movimiento no se edita —se borra y se vuelve a
+    registrar, como un abono— y no hay un saldo que pueda quedar desactualizado.
+
+    | tipo     | caja | deuda de la turbo con la contraparte |
+    | prestamo |  +   | sube                                  |
+    | pago     |  −   | baja (nunca por debajo de cero)       |
+    | aporte   |  +   | no cambia                             |
+    | retiro   |  −   | no cambia                             |
+    """
+
+    __tablename__ = "transporte_movimientos"
+
+    # La caja es de cada vehículo: con una sola turbo da igual, con dos no se
+    # mezclan los fondos.
+    vehiculo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vehiculos.id"), index=True)
+    fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    tipo: Mapped[str] = mapped_column(String(15), nullable=False, index=True)
+    contraparte: Mapped[str] = mapped_column(
+        String(10), default=CONTRAPARTE_QUESERA, server_default=CONTRAPARTE_QUESERA,
+        nullable=False,
+    )
+    # Solo cuando la contraparte es un chofer (los choferes no tienen directorio).
+    contraparte_nombre: Mapped[str | None] = mapped_column(String(150))
+    valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    metodo: Mapped[str] = mapped_column(String(30), default=METODO_EFECTIVO)
+    concepto: Mapped[str | None] = mapped_column(String(300))
+
+    vehiculo: Mapped[Vehiculo] = relationship(lazy="joined")
+
+    @property
+    def vehiculo_placa(self) -> str | None:
+        return self.vehiculo.placa if self.vehiculo else None
+
+    @property
+    def vehiculo_nombre(self) -> str | None:
+        return self.vehiculo.nombre if self.vehiculo else None

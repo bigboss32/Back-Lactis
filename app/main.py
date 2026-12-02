@@ -35,6 +35,7 @@ from app.modules.rutas.router import router as rutas_router
 from app.modules.sucursales.router import router as sucursales_router
 from app.modules.suscripcion.router import router as suscripcion_router
 from app.modules.transportadores.router import router as transportadores_router
+from app.modules.transporte.caja_router import router as transporte_caja_router
 from app.modules.transporte.router import (
     documentos_router as transporte_documentos_router,
     gastos_router as transporte_gastos_router,
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
     app.include_router(gastos_router, prefix=f"{prefix}/gastos")
     app.include_router(categorias_gasto_router, prefix=f"{prefix}/categorias-gasto")
     app.include_router(transporte_router, prefix=f"{prefix}/transporte")
+    app.include_router(transporte_caja_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_vehiculos_router, prefix=f"{prefix}/transporte/vehiculos")
     app.include_router(transporte_gastos_router, prefix=f"{prefix}/transporte/gastos")
     app.include_router(transporte_mantenimientos_router, prefix=f"{prefix}/transporte/mantenimientos")

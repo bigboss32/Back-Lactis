@@ -52,6 +52,7 @@ from app.modules.transportadores.models import (  # noqa: F401
 )
 from app.modules.transporte.models import (  # noqa: F401
     AbonoFlete,
+    MovimientoTurbo,
     Vehiculo,
     VehiculoDocumento,
     VehiculoGasto,
