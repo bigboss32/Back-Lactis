@@ -19,7 +19,8 @@ from pydantic import Field, model_validator
 from app.common.schemas import BaseSchema, TenantRead
 
 TipoMovimiento = Literal["prestamo", "pago", "aporte", "retiro"]
-Contraparte = Literal["quesera", "conductor", "admin"]
+# 'proveedor' = a quien se le quedó debiendo un egreso (lo fiado): solo recibe pagos
+Contraparte = Literal["quesera", "conductor", "admin", "proveedor"]
 Granularidad = Literal["dia", "semana", "mes"]
 
 
@@ -28,9 +29,10 @@ class MovimientoCreate(BaseSchema):
     vehiculo_id: uuid.UUID
     fecha: date
     tipo: TipoMovimiento
-    # Solo cuenta en préstamo y pago. Aporte y retiro son siempre de la quesera.
+    # Solo cuenta en préstamo y pago. Aporte y retiro son siempre de la quesera. A un
+    # proveedor solo se le hace pago (de lo que se le quedó debiendo).
     contraparte: Contraparte = "quesera"
-    # Obligatorio cuando la contraparte es un chofer.
+    # Obligatorio cuando la contraparte es un chofer o un proveedor.
     contraparte_nombre: str | None = Field(default=None, max_length=150)
     valor: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     metodo: str = Field(default="efectivo", max_length=30)
@@ -38,7 +40,10 @@ class MovimientoCreate(BaseSchema):
 
     @model_validator(mode="after")
     def _contraparte_coherente(self) -> "MovimientoCreate":
-        if self.tipo in ("aporte", "retiro") and self.contraparte != "quesera":
+        # El proveedor lo rechaza el servicio (`MovimientoTurboService.crear`) con su
+        # propio mensaje: un error de este validador sale como "Datos de entrada
+        # inválidos" (no es de un campo) y el usuario no sabría qué corregir.
+        if self.tipo in ("aporte", "retiro") and self.contraparte not in ("quesera", "proveedor"):
             raise ValueError("Un aporte o un retiro siempre es de la quesera")
         return self
 
@@ -58,14 +63,17 @@ class MovimientoRead(TenantRead):
 
 # ---------------------------------------------------------------------- deudas
 class DeudaTurbo(BaseSchema):
-    """Lo que la turbo le debe a UNA contraparte: la quesera, el administrador, o un chofer
-    por su nombre. `saldo` negativo = la turbo le pagó de más (queda a favor de ella)."""
+    """Lo que la turbo le debe a UNA contraparte: la quesera, el administrador, un chofer
+    por su nombre, o un proveedor por su nombre (lo que se le quedó debiendo: lo fiado).
+    `saldo` negativo = la turbo le pagó de más (queda a favor de ella)."""
 
-    contraparte: str  # 'quesera' | 'conductor' | 'admin'
-    nombre: str | None  # null para la quesera y el administrador
-    prestado: Decimal  # préstamos recibidos de esa contraparte
-    gastos_pagados: Decimal  # gastos que esa contraparte puso de su bolsillo
-    pagado: Decimal  # lo que la turbo ya le devolvió
+    contraparte: str  # 'quesera' | 'conductor' | 'admin' | 'proveedor'
+    nombre: str | None  # del chofer o del proveedor; null para la quesera y el administrador
+    prestado: Decimal  # préstamos recibidos de esa contraparte (un proveedor: siempre 0)
+    # Egresos que esa contraparte puso de su bolsillo; de un proveedor, los que le
+    # quedaron debiendo (fiados)
+    gastos_pagados: Decimal
+    pagado: Decimal  # lo que la turbo ya le devolvió (o le pagó de lo fiado)
     saldo: Decimal  # prestado + gastos_pagados - pagado
 
 
@@ -99,18 +107,23 @@ class SalidasCaja(BaseSchema):
     pago_conductores: Decimal
     mantenimientos: Decimal
     documentos: Decimal
-    pagos_deudas: Decimal  # devoluciones a la quesera y reintegros a choferes
+    # Devoluciones a la quesera y al administrador, reintegros a choferes y pagos a
+    # proveedores de lo que se les quedó debiendo
+    pagos_deudas: Decimal
     retiros: Decimal
     total: Decimal
 
 
 class EgresosPorPagador(BaseSchema):
-    """Todos los egresos del vehículo del período según quién puso la plata. Suma
-    lo mismo que gastos + conductores + mantenimientos + documentos del resumen."""
+    """Todos los egresos del vehículo del período según quién puso la plata (o a quién
+    se le quedó debiendo: `proveedor`, lo fiado). Suma lo mismo que gastos + conductores
+    + mantenimientos + documentos del resumen:
+        total = caja + conductor + quesera + proveedor"""
 
     caja: Decimal
     conductor: Decimal
     quesera: Decimal
+    proveedor: Decimal  # lo que quedó fiado: no lo ha pagado nadie todavía
     total: Decimal
 
 

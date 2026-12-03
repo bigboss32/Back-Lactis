@@ -60,10 +60,12 @@ def listar_movimientos(
     db: DbSession,
     ctx: RequestContext = Depends(require_permission("transporte", "consultar")),
     params: PageParams = Depends(page_params),
-    search: str | None = Query(None, description="Concepto o nombre del chofer"),
+    search: str | None = Query(None, description="Concepto o nombre del chofer o del proveedor"),
     vehiculo_id: uuid.UUID | None = Query(None),
     tipo: str | None = Query(None, description="prestamo | pago | aporte | retiro"),
-    contraparte: str | None = Query(None, description="quesera | conductor | admin"),
+    contraparte: str | None = Query(
+        None, description="quesera | conductor | admin | proveedor (lo fiado)"
+    ),
     desde: date | None = Query(None),
     hasta: date | None = Query(None),
 ) -> Page[MovimientoRead]:
@@ -77,7 +79,7 @@ def listar_movimientos(
 @router.post(
     "/caja/movimientos", response_model=MovimientoRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Registrar un préstamo, un pago de deuda, un aporte o un retiro",
+    summary="Registrar un préstamo, un pago de deuda (también de lo fiado), un aporte o un retiro",
 )
 def crear_movimiento(
     payload: MovimientoCreate,

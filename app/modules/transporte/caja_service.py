@@ -5,11 +5,13 @@ TODO sale de la lista de hechos de `caja_repository.py` (cobros, egresos y movim
 así que los desgloses suman exacto la cifra grande:
 
     caja      = cobros + préstamos + aportes - egresos pagados con la caja - pagos - retiros
-    deuda(c)  = préstamos de c + gastos que c puso de su bolsillo - pagos a c
+    deuda(c)  = préstamos de c + gastos que c puso de su bolsillo (o que le quedaron
+                debiendo, si c es un proveedor: lo fiado) - pagos a c
     posición  = caja + por cobrar - deuda total
 
 SUPUESTOS que conviene saber (están dichos también en la pantalla):
-  · Lo que no se marca como pagado por el chofer o por la quesera salió de la caja.
+  · Lo que no se marca como pagado por el chofer o por la quesera, ni como fiado
+    (quedó debiendo a un proveedor), salió de la caja.
   · El pago del conductor sale de la caja el día que sale el viaje.
   · La caja es "lo que debería haber" según lo registrado: si el efectivo real es otro,
     falta registrar algo (un préstamo, un retiro, un gasto).
@@ -51,13 +53,16 @@ from app.modules.transporte.caja_schemas import (
 from app.modules.transporte.models import (
     CONTRAPARTE_ADMIN,
     CONTRAPARTE_CONDUCTOR,
+    CONTRAPARTE_PROVEEDOR,
     CONTRAPARTE_QUESERA,
+    CONTRAPARTES_CON_NOMBRE,
     MOV_APORTE,
     MOV_PAGO,
     MOV_PRESTAMO,
     MOV_RETIRO,
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
+    PAGADOR_PROVEEDOR,
     PAGADOR_QUESERA,
     MovimientoTurbo,
     Vehiculo,
@@ -84,6 +89,9 @@ MAX_DIAS_POR_SEMANA = 200
 
 SIN_NOMBRE = "(sin nombre)"
 
+# Lo que le dice el servidor a quien intenta prestar, aportar o retirar con un proveedor
+MENSAJE_PROVEEDOR_SOLO_PAGO = "A un proveedor solo se le paga lo que se le quedó debiendo"
+
 
 # ----------------------------------------------------------------- nombres y tramos
 def normalizar_nombre(nombre: str | None) -> str:
@@ -98,7 +106,8 @@ def normalizar_nombre(nombre: str | None) -> str:
 
 
 def clave_de_nombre(nombre: str | None) -> str:
-    """Con esto se agrupa el chofer: "Yojan" y "yojan " son la misma persona."""
+    """Con esto se agrupa el chofer (y el proveedor de lo fiado): "Yojan" y "yojan "
+    son la misma persona, "Bomba Texaco" y "bomba  texaco" el mismo proveedor."""
     return normalizar_nombre(nombre).casefold()
 
 
@@ -150,7 +159,8 @@ def efecto_en_caja(hecho: Hecho) -> Decimal:
     if hecho.tipo in (MOV_PAGO, MOV_RETIRO):
         return -hecho.valor
     if hecho.tipo == HECHO_EGRESO:
-        # Lo que pagó el chofer o la quesera no sale de la caja: se queda debiendo
+        # Lo que pagó el chofer o la quesera, o quedó fiado con un proveedor, no sale
+        # de la caja: se queda debiendo
         return -hecho.valor if hecho.pagador == PAGADOR_CAJA else CERO
     raise ValueError(f"tipo de hecho desconocido: {hecho.tipo}")
 
@@ -167,18 +177,20 @@ def efecto_en_deuda(hecho: Hecho) -> Decimal:
 
 
 def _llave_de_deuda(contraparte: str | None, nombre: str | None) -> tuple[str, str]:
-    """Cada chofer es una deuda aparte (por su nombre); la quesera y el administrador, una
-    cada uno, sin nombre."""
-    if contraparte == CONTRAPARTE_CONDUCTOR:
-        return CONTRAPARTE_CONDUCTOR, clave_de_nombre(nombre)
+    """Cada chofer y cada proveedor (lo fiado) es una deuda aparte, por su nombre; la
+    quesera y el administrador, una cada uno, sin nombre. Un chofer y un proveedor con el
+    mismo nombre son dos deudas distintas."""
+    if contraparte in CONTRAPARTES_CON_NOMBRE:
+        return contraparte, clave_de_nombre(nombre)
     if contraparte == CONTRAPARTE_ADMIN:
         return CONTRAPARTE_ADMIN, ""
     return CONTRAPARTE_QUESERA, ""
 
 
 def deudas_de(hechos: list[Hecho]) -> list[DeudaTurbo]:
-    """Una fila por contraparte con historia: la quesera, y cada chofer por nombre.
-    La más grande primero. `saldo` = prestado + gastos pagados - pagado."""
+    """Una fila por contraparte con historia: la quesera, el administrador, y cada chofer
+    y cada proveedor (lo fiado) por nombre. La más grande primero. `saldo` = prestado +
+    gastos pagados (o fiados) - pagado."""
     acumulado: dict[tuple[str, str], dict[str, Any]] = {}
     for hecho in sorted(hechos, key=lambda h: h.fecha):
         if efecto_en_deuda(hecho) == CERO:
@@ -188,9 +200,10 @@ def deudas_de(hechos: list[Hecho]) -> list[DeudaTurbo]:
             llave,
             {
                 "contraparte": llave[0],
-                # El nombre que escribieron la primera vez; la quesera no lleva
+                # El nombre que escribieron la primera vez; la quesera y el
+                # administrador no llevan
                 "nombre": (normalizar_nombre(hecho.nombre) or SIN_NOMBRE)
-                if llave[0] == CONTRAPARTE_CONDUCTOR else None,
+                if llave[0] in CONTRAPARTES_CON_NOMBRE else None,
                 "prestado": CERO, "gastos_pagados": CERO, "pagado": CERO,
             },
         )
@@ -218,6 +231,8 @@ def saldo_con(deudas: list[DeudaTurbo], contraparte: str, nombre: str | None) ->
 
 
 def quien_es(contraparte: str, nombre: str | None) -> str:
+    """Cómo se nombra a la contraparte en los mensajes: el chofer y el proveedor, por su
+    nombre ("Yojan", "Bomba Texaco")."""
     if contraparte == CONTRAPARTE_QUESERA:
         return "la quesera"
     if contraparte == CONTRAPARTE_ADMIN:
@@ -227,7 +242,7 @@ def quien_es(contraparte: str, nombre: str | None) -> str:
 
 def a_quien_es(contraparte: str, nombre: str | None) -> str:
     """Lo mismo con la "a" ya puesta, para las frases: "a la quesera", "al administrador"
-    (la "a" y el "el" se juntan), "a Yojan"."""
+    (la "a" y el "el" se juntan), "a Yojan", "a Bomba Texaco"."""
     if contraparte == CONTRAPARTE_ADMIN:
         return "al administrador"
     return f"a {quien_es(contraparte, nombre)}"
@@ -324,7 +339,10 @@ class CajaTurboService:
         cobros = prestamos = aportes = CERO
         gastos = pago_conductores = mantenimientos = documentos = CERO
         pagos = retiros = CERO
-        por_pagador = {PAGADOR_CAJA: CERO, PAGADOR_CONDUCTOR: CERO, PAGADOR_QUESERA: CERO}
+        por_pagador = {
+            PAGADOR_CAJA: CERO, PAGADOR_CONDUCTOR: CERO, PAGADOR_QUESERA: CERO,
+            PAGADOR_PROVEEDOR: CERO,
+        }
         for h in hechos:
             if h.tipo == HECHO_COBRO:
                 cobros += h.valor
@@ -339,7 +357,7 @@ class CajaTurboService:
             elif h.tipo == HECHO_EGRESO:
                 por_pagador[h.pagador] += h.valor
                 if h.pagador != PAGADOR_CAJA:
-                    continue  # lo puso otro: no salió de la caja
+                    continue  # lo puso otro o quedó fiado: no salió de la caja
                 if h.rubro == RUBRO_PAGO_CONDUCTOR:
                     pago_conductores += h.valor
                 elif h.rubro == RUBRO_MANTENIMIENTO:
@@ -363,6 +381,7 @@ class CajaTurboService:
                 caja=por_pagador[PAGADOR_CAJA],
                 conductor=por_pagador[PAGADOR_CONDUCTOR],
                 quesera=por_pagador[PAGADOR_QUESERA],
+                proveedor=por_pagador[PAGADOR_PROVEEDOR],
                 total=sum(por_pagador.values(), CERO),
             ),
         )
@@ -442,8 +461,9 @@ def sin_dejar_deudas_en_negativo(
     db, ctx, *vehiculo_ids: uuid.UUID | None
 ) -> Iterator[None]:
     """Envuelve un cambio que puede BORRAR lo que se le debía a alguien (editar o borrar
-    un gasto que puso el chofer, anular el viaje que lo tenía): si al terminar la turbo
-    le habría pagado a esa persona más de lo que le debe, se rechaza.
+    un gasto que puso el chofer o que quedó fiado con un proveedor, anular el viaje que
+    lo tenía): si al terminar la turbo le habría pagado a esa persona (o a ese proveedor)
+    más de lo que le debe, se rechaza.
 
     Sin esto el orden de las cosas decidía: pagarle al chofer los $50.000 del peaje y
     DESPUÉS borrar ese peaje dejaba una deuda de −$50.000 que nadie sabía explicar. Se
@@ -475,7 +495,8 @@ def sin_dejar_deudas_en_negativo(
 # ----------------------------------------------------------------- movimientos
 class MovimientoTurboService(BaseService[MovimientoTurbo]):
     """Registrar y borrar préstamos, pagos, aportes y retiros de la cuenta de la turbo.
-    No se editan: se borra y se vuelve a registrar (como un abono)."""
+    No se editan: se borra y se vuelve a registrar (como un abono). A un proveedor (lo
+    fiado) solo se le registran pagos."""
 
     repository_cls = MovimientoTurboRepository
     modulo = "transporte"
@@ -487,13 +508,23 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
         data = payload.model_dump() if isinstance(payload, BaseModel) else dict(payload)
         VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(data["vehiculo_id"])
 
+        data.setdefault("contraparte", CONTRAPARTE_QUESERA)
+        if data["contraparte"] == CONTRAPARTE_PROVEEDOR and data["tipo"] != MOV_PAGO:
+            # El proveedor no le presta plata a la turbo: le fió un gasto, y la deuda la
+            # sube ese egreso fiado. Lo único que se le hace es pagarle.
+            raise BusinessError(MENSAJE_PROVEEDOR_SOLO_PAGO)
         if data["tipo"] in (MOV_APORTE, MOV_RETIRO):
             # Son plata entre la quesera y la turbo, sin deuda de por medio
             data["contraparte"] = CONTRAPARTE_QUESERA
-        if data["contraparte"] == CONTRAPARTE_CONDUCTOR:
+        if data["contraparte"] in CONTRAPARTES_CON_NOMBRE:
             nombre = normalizar_nombre(data.get("contraparte_nombre"))
             if not nombre:
-                raise BusinessError("Escriba el nombre del chofer")
+                raise BusinessError(
+                    "Escriba el nombre del chofer"
+                    if data["contraparte"] == CONTRAPARTE_CONDUCTOR
+                    else "Escriba a qué proveedor se le paga (la bomba, el taller…): así "
+                    "se sabe qué deuda baja"
+                )
             data["contraparte_nombre"] = nombre
         else:
             data["contraparte_nombre"] = None

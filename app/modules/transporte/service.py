@@ -35,6 +35,8 @@ from app.modules.transporte.models import (
     METODO_EFECTIVO,
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
+    PAGADOR_PROVEEDOR,
+    PAGADORES_CON_NOMBRE,
     UNIDAD_KG,
     AbonoFlete,
     MovimientoTurbo,
@@ -85,6 +87,14 @@ MAXIMO_DESCRIPCION_SERVICIO = 200
 # Lo que cambiar el cobro de un servicio con varios productos NO puede traer: se edita
 # desde la lista de productos (`lineas`), y esos campos los deriva el servidor.
 CAMPOS_DE_COBRO_DEL_SERVICIO = ("tipo_cobro", "kilos", "tarifa_kilo", "valor_total", "descripcion")
+# Lo que dice el servidor cuando falta a quién se le debe un egreso
+MENSAJE_FALTA_CHOFER = (
+    "Escriba el nombre del chofer que puso la plata: así se sabe a quién se le debe"
+)
+MENSAJE_FALTA_PROVEEDOR = (
+    "Escriba a quién se le quedó debiendo (la bomba, el taller…): así se sabe a quién "
+    "se le debe"
+)
 
 
 def _estado_pago(valor_total: Decimal, abonado: Decimal) -> str:
@@ -105,8 +115,13 @@ def _resolver_pagador(
     mete nada: un cliente que no sabe de esto no puede borrar el pagador por descuido.
 
     Si pagó el chofer hace falta su nombre (de ahí se sabe a quién se le debe): el que
-    escriban, o el conductor del viaje cuando el gasto es de un viaje. Si pagó la caja
-    o la quesera, el nombre no aplica y se limpia.
+    escriban, o el conductor del viaje cuando el gasto es de un viaje. Si quedó fiado
+    ('proveedor') hace falta a quién se le quedó debiendo, y ese nombre lo tienen que
+    escribir: el conductor del viaje NO es el proveedor. Si pagó la caja o la quesera,
+    el nombre no aplica y se limpia.
+
+    Al editar, el nombre guardado solo se conserva si el pagador sigue siendo el mismo:
+    pasar un gasto del chofer a fiado no puede dejar al chofer como el proveedor.
     """
     if actual is not None and "pagado_por" not in data and "pagado_por_nombre" not in data:
         return
@@ -114,14 +129,19 @@ def _resolver_pagador(
         actual.pagado_por if actual is not None else PAGADOR_CAJA
     )
     pagador = pagador or PAGADOR_CAJA
-    if pagador == PAGADOR_CONDUCTOR:
-        nombre = data.get("pagado_por_nombre") if "pagado_por_nombre" in data else (
-            actual.pagado_por_nombre if actual is not None else None
-        )
-        nombre = normalizar_nombre(nombre) or normalizar_nombre(conductor_del_viaje)
+    if pagador in PAGADORES_CON_NOMBRE:
+        if "pagado_por_nombre" in data:
+            nombre = data.get("pagado_por_nombre")
+        elif actual is not None and (actual.pagado_por or PAGADOR_CAJA) == pagador:
+            nombre = actual.pagado_por_nombre
+        else:
+            nombre = None
+        nombre = normalizar_nombre(nombre)
+        if pagador == PAGADOR_CONDUCTOR:
+            nombre = nombre or normalizar_nombre(conductor_del_viaje)
         if not nombre:
             raise BusinessError(
-                "Escriba el nombre del chofer que puso la plata: así se sabe a quién se le debe"
+                MENSAJE_FALTA_CHOFER if pagador == PAGADOR_CONDUCTOR else MENSAJE_FALTA_PROVEEDOR
             )
         data["pagado_por_nombre"] = nombre
     else:
@@ -130,16 +150,18 @@ def _resolver_pagador(
 
 
 def _puso_otro(egreso: Any) -> bool:
-    """El egreso lo pagó el chofer o la quesera (y por eso la turbo les debe)."""
+    """El egreso lo pagó el chofer o la quesera, o quedó fiado con un proveedor (y por
+    eso la turbo les debe)."""
     return (egreso.pagado_por or PAGADOR_CAJA) != PAGADOR_CAJA
 
 
 def _cuidar_deuda(
     db, ctx, egreso: Any, *vehiculo_ids: uuid.UUID | None
 ) -> AbstractContextManager[None]:
-    """Cambiar o borrar un egreso que puso otro puede dejar a la turbo habiéndole pagado
-    de más: se vigila (ver `sin_dejar_deudas_en_negativo`). Uno pagado por la caja no
-    toca ninguna deuda, y ahí no se gasta ni una consulta."""
+    """Cambiar o borrar un egreso que puso otro (o que quedó fiado) puede dejar a la turbo
+    habiéndole pagado de más a esa persona o a ese proveedor: se vigila (ver
+    `sin_dejar_deudas_en_negativo`). Uno pagado por la caja no toca ninguna deuda, y ahí
+    no se gasta ni una consulta."""
     if not _puso_otro(egreso):
         return nullcontext()
     return sin_dejar_deudas_en_negativo(db, ctx, egreso.vehiculo_id, *vehiculo_ids)
@@ -200,17 +222,18 @@ class VehiculoService(BaseService[Vehiculo]):
                 "No se puede eliminar un vehículo con préstamos o pagos en su cuenta; "
                 "elimine primero esos movimientos"
             )
-        # Un gasto general (sin viaje) que puso el chofer o la quesera es plata que la
-        # turbo les debe: borrar el vehículo la haría desaparecer de la cuenta del
-        # vehículo pero NO de la cuenta general, y nadie sabría por qué no cuadra.
+        # Un gasto general (sin viaje) que puso el chofer o la quesera, o que quedó fiado
+        # con un proveedor, es plata que la turbo debe: borrar el vehículo la haría
+        # desaparecer de la cuenta del vehículo pero NO de la cuenta general, y nadie
+        # sabría por qué no cuadra.
         if any(
             hecho.tipo == HECHO_EGRESO and hecho.pagador != PAGADOR_CAJA
             for hecho in CajaRepository(self.db, self.ctx.empresa_id).hechos(None, obj.id)
         ):
             raise BusinessError(
                 "No se puede eliminar un vehículo con gastos, mantenimientos o documentos "
-                "que pagó el chofer o la quesera: la turbo les debe esa plata. "
-                "Elimine primero esos registros"
+                "que pagó el chofer o la quesera, o que quedaron fiados: la turbo debe esa "
+                "plata. Elimine primero esos registros"
             )
 
 
@@ -318,7 +341,8 @@ class ViajeService(BaseService[Viaje]):
 
     def _cuidar_deudas(self, viaje: Viaje) -> AbstractContextManager[None]:
         """Anular o borrar el viaje saca de la cuenta los gastos que puso el chofer o la
-        quesera: si ya se les había pagado, la deuda quedaría en negativo."""
+        quesera, o que quedaron fiados con un proveedor: si ya se les había pagado, la
+        deuda quedaría en negativo."""
         if any(_puso_otro(g) for g in viaje.gastos_vigentes):
             return sin_dejar_deudas_en_negativo(self.db, self.ctx, viaje.vehiculo_id)
         return nullcontext()
@@ -841,7 +865,8 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
 
     def _conductor_de(self, viaje_id: uuid.UUID | None) -> str | None:
         """El conductor del viaje del gasto: es quien se supone que puso la plata si
-        el gasto es de un viaje y no dijeron otro nombre."""
+        el gasto es de un viaje, lo pagó el chofer y no dijeron otro nombre (para lo
+        fiado no se usa: el conductor no es el proveedor)."""
         if viaje_id is None:
             return None
         viaje = ViajeRepository(self.db, self.ctx.empresa_id).get(viaje_id)
@@ -1006,10 +1031,10 @@ class VehiculoDocumentoService(BaseService[VehiculoDocumento]):
         data: dict[str, Any], actual: VehiculoDocumento | None = None
     ) -> None:
         """Un documento cuenta en la cuenta de la turbo el día de su EXPEDICIÓN; sin esa
-        fecha no tiene día y desaparece de la cuenta. Si lo pagó el chofer o la quesera
-        eso haría desaparecer una deuda en silencio, así que en ese caso la fecha es
-        obligatoria. (Uno pagado por la caja sin expedición sigue siendo válido: solo es
-        una alerta de vencimiento, y no mueve ninguna deuda.)"""
+        fecha no tiene día y desaparece de la cuenta. Si lo pagó el chofer o la quesera,
+        o quedó fiado, eso haría desaparecer una deuda en silencio, así que en ese caso la
+        fecha es obligatoria. (Uno pagado por la caja sin expedición sigue siendo válido:
+        solo es una alerta de vencimiento, y no mueve ninguna deuda.)"""
 
         def vigente(campo: str) -> Any:
             if campo in data:
@@ -1022,6 +1047,12 @@ class VehiculoDocumentoService(BaseService[VehiculoDocumento]):
             and Decimal(vigente("valor") or CERO) > CERO
             and vigente("fecha_expedicion") is None
         ):
+            if pagador == PAGADOR_PROVEEDOR:
+                # Nadie lo ha pagado: decir "cuándo se pagó" sería falso
+                raise BusinessError(
+                    "Para anotar un documento fiado hace falta su fecha de expedición: "
+                    "de ahí se sabe desde cuándo se debe"
+                )
             raise BusinessError(
                 "Para anotar quién puso la plata de un documento hace falta su fecha de "
                 "expedición: de ahí se sabe cuándo se pagó"

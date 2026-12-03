@@ -20,11 +20,11 @@ from sqlalchemy import select
 
 from app.common.repository import BaseRepository
 from app.modules.transporte.models import (
-    CONTRAPARTE_CONDUCTOR,
+    CONTRAPARTE_DEL_PAGADOR,
     CONTRAPARTE_QUESERA,
+    CONTRAPARTES_CON_NOMBRE,
     ESTADO_SERVICIO_INTERNO,
     PAGADOR_CAJA,
-    PAGADOR_CONDUCTOR,
     AbonoFlete,
     MovimientoTurbo,
     VehiculoDocumento,
@@ -66,11 +66,13 @@ class Hecho:
     vehiculo_id: uuid.UUID
     # Egreso: categoría de gasto, o 'pago_conductor' / 'mantenimiento' / 'documento'
     rubro: str = ""
-    # Egreso: quién puso la plata ('caja', 'conductor' o 'quesera')
+    # Egreso: quién puso la plata ('caja', 'conductor', 'quesera', o 'proveedor' si
+    # quedó fiado)
     pagador: str = PAGADOR_CAJA
     # A quién se le debe: el prestamista de un préstamo, el que recibe un pago, o el
-    # que puso la plata de un egreso que no pagó la caja. Null en lo demás.
+    # que puso la plata (o fió) un egreso que no pagó la caja. Null en lo demás.
     contraparte: str | None = None
+    # Solo del chofer o del proveedor (una deuda por nombre)
     nombre: str | None = None
     # Solo en los cobros: de qué flete son (para la cartera al corte)
     servicio_id: uuid.UUID | None = None
@@ -83,11 +85,14 @@ class MovimientoTurboRepository(BaseRepository[MovimientoTurbo]):
 
 
 def _contraparte_del_egreso(pagador: str, nombre: str | None) -> tuple[str | None, str | None]:
-    if pagador == PAGADOR_CONDUCTOR:
-        return CONTRAPARTE_CONDUCTOR, nombre
+    """A quién le queda debiendo la turbo un egreso, y con qué nombre: el chofer que lo
+    pagó y el proveedor que lo fió, por su nombre; la quesera, sin nombre. Lo que pagó la
+    caja no se le debe a nadie. Un pagador que no se conozca se trata como la quesera,
+    que es como se trataba todo lo que no fuera la caja ni el chofer."""
     if pagador == PAGADOR_CAJA:
         return None, None
-    return CONTRAPARTE_QUESERA, None
+    contraparte = CONTRAPARTE_DEL_PAGADOR.get(pagador, CONTRAPARTE_QUESERA)
+    return contraparte, (nombre if contraparte in CONTRAPARTES_CON_NOMBRE else None)
 
 
 class CajaRepository:

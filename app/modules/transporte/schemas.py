@@ -24,8 +24,9 @@ CategoriaGastoVehiculo = Literal[
 TipoDocumento = Literal["soat", "tecnomecanica", "seguro", "impuesto", "otro"]
 TipoMantenimiento = Literal["preventivo", "correctivo"]
 # Quién puso la plata de un egreso: la caja de la turbo (lo de siempre), el chofer
-# de su bolsillo o la quesera directamente. Ver `PagadoPorMixin`.
-Pagador = Literal["caja", "conductor", "quesera"]
+# de su bolsillo, la quesera directamente, o nadie todavía porque quedó fiado con un
+# proveedor ('proveedor': la bomba, el taller…). Ver `PagadoPorMixin`.
+Pagador = Literal["caja", "conductor", "quesera", "proveedor"]
 
 
 # ------------------------------------------------------------------ vehículos
@@ -263,12 +264,15 @@ class ViajeRead(TenantRead):
     utilidad: Decimal
     saldo_cartera: Decimal
     # La plata del viaje, en efectivo: lo cobrado de verdad y de quién salió cada
-    # gasto. total_gastos_viaje = pago_conductor + gastos_pagados_caja +
-    # puesto_por_conductor + puesto_por_quesera.
+    # gasto (o a quién se le quedó debiendo). total_gastos_viaje = pago_conductor +
+    # gastos_pagados_caja + puesto_por_conductor + puesto_por_quesera +
+    # puesto_por_proveedor.
     total_cobrado: Decimal
     gastos_pagados_caja: Decimal
     puesto_por_conductor: Decimal
     puesto_por_quesera: Decimal
+    # Gastos del viaje que quedaron fiados (nadie los ha pagado; la turbo los debe)
+    puesto_por_proveedor: Decimal
     caja_del_viaje: Decimal
 
 
@@ -282,8 +286,10 @@ class ViajeGastoCreate(BaseSchema):
     valor: Decimal = Field(gt=0)
     odometro: Decimal | None = Field(default=None, ge=0)
     pagado_por: Pagador = "caja"
-    # Solo si pagó el chofer. En un gasto de viaje, sin nombre se toma el conductor
-    # del viaje; en uno general (o sin conductor en el viaje) el nombre es obligatorio.
+    # Solo si pagó el chofer o quedó fiado. Del chofer: en un gasto de viaje, sin
+    # nombre se toma el conductor del viaje; en uno general (o sin conductor en el
+    # viaje) el nombre es obligatorio. Fiado ('proveedor'): siempre obligatorio, es a
+    # quién se le quedó debiendo (nunca se toma el conductor del viaje).
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
@@ -339,6 +345,7 @@ class MantenimientoCreate(BaseSchema):
     proximo_odometro: Decimal | None = Field(default=None, ge=0)
     proxima_fecha: date | None = None
     pagado_por: Pagador = "caja"
+    # Obligatorio si pagó el chofer o quedó fiado ('proveedor'): a quién se le debe
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 
@@ -384,6 +391,7 @@ class DocumentoCreate(BaseSchema):
     fecha_vencimiento: date
     valor: Decimal = Field(default=Decimal("0"), ge=0)
     pagado_por: Pagador = "caja"
+    # Obligatorio si pagó el chofer o quedó fiado ('proveedor'): a quién se le debe
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
 

@@ -52,15 +52,23 @@ UNIDADES_LINEA = (UNIDAD_KG, UNIDAD_CAJA, UNIDAD_BULTO, UNIDAD_UNIDAD, UNIDAD_FI
 METODO_EFECTIVO = "efectivo"
 
 # QUIÉN PUSO LA PLATA de un egreso del vehículo (gasto, mantenimiento, documento).
-# "caja" es lo de siempre: salió del efectivo de la turbo. Los otros dos son plata
-# de otro: el chofer que pagó de su bolsillo o la quesera que pagó directo. El
-# egreso cuenta igual en la utilidad (el gasto existe, lo haya pagado quien lo
-# haya pagado), pero NO sale de la caja de la turbo: la turbo queda DEBIÉNDOLE a
-# quien lo puso, hasta que le pague (`MOV_PAGO`).
+# "caja" es lo de siempre: salió del efectivo de la turbo. Los otros no salieron de
+# la caja: el chofer que pagó de su bolsillo, la quesera que pagó directo, o un
+# proveedor (la bomba, el taller…) al que se le quedó DEBIENDO: el gasto fiado, que
+# nadie ha pagado todavía. El egreso cuenta igual en la utilidad (el gasto existe, lo
+# haya pagado quien lo haya pagado, o aunque no lo haya pagado nadie), pero NO sale
+# de la caja de la turbo: la turbo queda DEBIÉNDOLE a quien lo puso o a quien le fió,
+# hasta que le pague (`MOV_PAGO`).
 PAGADOR_CAJA = "caja"
 PAGADOR_CONDUCTOR = "conductor"
 PAGADOR_QUESERA = "quesera"
-PAGADORES = (PAGADOR_CAJA, PAGADOR_CONDUCTOR, PAGADOR_QUESERA)
+# "proveedor" y no "fiado": es a quién se le debe, como los otros. Cabe en los 10
+# caracteres de la columna, así que no hace falta tocar el esquema.
+PAGADOR_PROVEEDOR = "proveedor"
+PAGADORES = (PAGADOR_CAJA, PAGADOR_CONDUCTOR, PAGADOR_QUESERA, PAGADOR_PROVEEDOR)
+# Los que necesitan un nombre para saber a quién se le debe (el chofer, el proveedor):
+# no tienen directorio, así que se agrupan por el nombre escrito.
+PAGADORES_CON_NOMBRE = (PAGADOR_CONDUCTOR, PAGADOR_PROVEEDOR)
 
 # Movimientos de la cuenta de la turbo (plata que entra o sale de su caja sin ser
 # un flete ni un gasto): ver `MovimientoTurbo`.
@@ -78,7 +86,20 @@ CONTRAPARTE_CONDUCTOR = "conductor"
 # quesera). Se guarda "admin" y no "administrador" porque la columna es de 10 caracteres y la
 # migración que la creó ya está aplicada en producción: no hace falta tocar el esquema.
 CONTRAPARTE_ADMIN = "admin"
-CONTRAPARTES = (CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR, CONTRAPARTE_ADMIN)
+# El proveedor al que se le quedó debiendo un egreso (lo fiado): una deuda por nombre, como
+# el chofer. A él solo se le PAGA: no le presta plata a la turbo ni le aporta ni le retira.
+CONTRAPARTE_PROVEEDOR = "proveedor"
+CONTRAPARTES = (
+    CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR, CONTRAPARTE_ADMIN, CONTRAPARTE_PROVEEDOR,
+)
+# Las que son una deuda por nombre (sin directorio): cada chofer y cada proveedor
+CONTRAPARTES_CON_NOMBRE = (CONTRAPARTE_CONDUCTOR, CONTRAPARTE_PROVEEDOR)
+# A quién le debe la turbo un egreso que NO pagó la caja, según quién lo puso
+CONTRAPARTE_DEL_PAGADOR = {
+    PAGADOR_CONDUCTOR: CONTRAPARTE_CONDUCTOR,
+    PAGADOR_QUESERA: CONTRAPARTE_QUESERA,
+    PAGADOR_PROVEEDOR: CONTRAPARTE_PROVEEDOR,
+}
 
 # Categorías de gasto del vehículo. NO incluyen los documentos legales a
 # propósito: el SOAT y compañía tienen tabla propia y suman en el resumen como
@@ -108,8 +129,9 @@ class PagadoPorMixin:
     pagado_por: Mapped[str] = mapped_column(
         String(10), default=PAGADOR_CAJA, server_default=PAGADOR_CAJA, nullable=False
     )
-    # Solo cuando pagó el chofer: a quién se le debe. Es texto (los choferes no
-    # tienen directorio) y se agrupa sin mayúsculas ni espacios de sobra.
+    # Solo cuando pagó el chofer o quedó fiado ('proveedor'): a quién se le debe. Es
+    # texto (ni los choferes ni los proveedores tienen directorio) y se agrupa sin
+    # mayúsculas ni espacios de sobra.
     pagado_por_nombre: Mapped[str | None] = mapped_column(String(150))
 
 
@@ -193,7 +215,8 @@ class Viaje(TenantMixin, AuditMixin, Base):
 
     @property
     def total_gastos_viaje(self) -> Decimal:
-        """Gastos registrados al viaje MÁS el pago del conductor."""
+        """Gastos registrados al viaje MÁS el pago del conductor, los haya pagado quien
+        los haya pagado (también los fiados, que todavía no pagó nadie)."""
         return sum((g.valor for g in self.gastos_vigentes), CERO) + (
             self.pago_conductor or CERO
         )
@@ -213,10 +236,11 @@ class Viaje(TenantMixin, AuditMixin, Base):
 
     # ------------------------------------------- la plata del viaje (caja vs. utilidad)
     # La utilidad dice si el viaje fue buen negocio; esto dice qué pasó con el
-    # EFECTIVO: cuánto se cobró de verdad y de quién salió cada gasto. Los cuatro
-    # pedazos suman el total de gastos del viaje:
+    # EFECTIVO: cuánto se cobró de verdad y de quién salió cada gasto (o a quién se le
+    # quedó debiendo). Los cinco pedazos suman el total de gastos del viaje:
     #   total_gastos_viaje = pago_conductor + gastos_pagados_caja
     #                        + puesto_por_conductor + puesto_por_quesera
+    #                        + puesto_por_proveedor
     @property
     def total_cobrado(self) -> Decimal:
         """Plata que ya entró por los fletes de terceros (el queso propio no
@@ -244,10 +268,17 @@ class Viaje(TenantMixin, AuditMixin, Base):
         return self._gastos_pagados_por(PAGADOR_QUESERA)
 
     @property
+    def puesto_por_proveedor(self) -> Decimal:
+        """Gastos del viaje que se quedaron debiendo (fiados en la bomba, el taller…):
+        nadie los ha pagado todavía y la turbo se los debe a ese proveedor."""
+        return self._gastos_pagados_por(PAGADOR_PROVEEDOR)
+
+    @property
     def caja_del_viaje(self) -> Decimal:
         """Lo que el viaje le dejó (o le quitó) a la caja: lo cobrado menos lo que
-        salió de la caja (gastos pagados con ella y el pago del conductor). Puede
-        ser negativo aunque la utilidad sea buena: es el cobro que falta."""
+        salió de la caja (gastos pagados con ella y el pago del conductor). Lo que
+        puso otro o quedó fiado no sale de aquí. Puede ser negativo aunque la utilidad
+        sea buena: es el cobro que falta."""
         return self.total_cobrado - self.gastos_pagados_caja - (self.pago_conductor or CERO)
 
     # Para las listas: la placa y el alias sin otra vuelta a la base (lazy joined)
@@ -413,7 +444,8 @@ class VehiculoDocumento(TenantMixin, AuditMixin, PagadoPorMixin, Base):
 class MovimientoTurbo(TenantMixin, AuditMixin, Base):
     """Plata que entra o sale de la caja de la turbo SIN ser un flete cobrado ni
     un gasto: lo que le presta o le aporta la quesera, lo que la turbo devuelve,
-    lo que le reintegra al chofer y lo que la quesera se lleva en utilidades.
+    lo que le reintegra al chofer, lo que le paga a un proveedor de lo que se le
+    quedó debiendo (lo fiado) y lo que la quesera se lleva en utilidades.
 
     La caja y las deudas NO se guardan en ninguna columna: salen de sumar, junto
     con los cobros y los egresos, todos los movimientos vivos (ver
@@ -425,6 +457,9 @@ class MovimientoTurbo(TenantMixin, AuditMixin, Base):
     | pago     |  −   | baja (nunca por debajo de cero)       |
     | aporte   |  +   | no cambia                             |
     | retiro   |  −   | no cambia                             |
+
+    A un proveedor ('proveedor') solo se le hace `pago`: él no le presta plata a la
+    turbo, solo le fió un gasto (la deuda la sube el egreso fiado, no un préstamo).
     """
 
     __tablename__ = "transporte_movimientos"
@@ -438,7 +473,7 @@ class MovimientoTurbo(TenantMixin, AuditMixin, Base):
         String(10), default=CONTRAPARTE_QUESERA, server_default=CONTRAPARTE_QUESERA,
         nullable=False,
     )
-    # Solo cuando la contraparte es un chofer (los choferes no tienen directorio).
+    # Solo cuando la contraparte es un chofer o un proveedor (no tienen directorio).
     contraparte_nombre: Mapped[str | None] = mapped_column(String(150))
     valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     metodo: Mapped[str] = mapped_column(String(30), default=METODO_EFECTIVO)
