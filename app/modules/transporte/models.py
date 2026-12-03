@@ -40,6 +40,15 @@ SENTIDO_REGRESO = "regreso"
 COBRO_POR_KILO = "por_kilo"
 COBRO_PRECIO_FIJO = "precio_fijo"
 
+# Unidades de un producto (línea) del flete. 'fijo' es un valor acordado que no
+# se mide en nada: la cantidad es 1 y el precio es el valor.
+UNIDAD_KG = "kg"
+UNIDAD_CAJA = "caja"
+UNIDAD_BULTO = "bulto"
+UNIDAD_UNIDAD = "unidad"
+UNIDAD_FIJO = "fijo"
+UNIDADES_LINEA = (UNIDAD_KG, UNIDAD_CAJA, UNIDAD_BULTO, UNIDAD_UNIDAD, UNIDAD_FIJO)
+
 METODO_EFECTIVO = "efectivo"
 
 # QUIÉN PUSO LA PLATA de un egreso del vehículo (gasto, mantenimiento, documento).
@@ -272,7 +281,11 @@ class ViajeServicio(TenantMixin, AuditMixin, Base):
     cliente_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("clientes.id"), index=True)
     cliente_nombre: Mapped[str | None] = mapped_column(String(150))
     descripcion: Mapped[str] = mapped_column(String(200), nullable=False)
+    # Con varios productos (`lineas`), `kilos` es SOLO la suma de las líneas en 'kg' (nulo si
+    # no hay ninguna): las cajas, bultos y unidades valen plata pero no son kilos. Es lo que
+    # suman los kilos del resumen y del análisis.
     kilos: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    # Con varios productos solo hay tarifa cuando la ÚNICA línea es en kilos
     tarifa_kilo: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     valor_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=CERO)
     abonado: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=CERO)
@@ -283,6 +296,13 @@ class ViajeServicio(TenantMixin, AuditMixin, Base):
         back_populates="servicio", lazy="selectin", cascade="all, delete-orphan",
         order_by="AbonoFlete.fecha",
     )
+    # Los productos del flete ("200 cajas de tomate + 30 kg de queso"). Un servicio
+    # sin líneas (todos los de antes) se comporta exactamente como siempre; con
+    # líneas, kilos/tarifa/valor_total/tipo_cobro/descripcion los DERIVA el servicio.
+    lineas: Mapped[list["ViajeServicioLinea"]] = relationship(
+        back_populates="servicio", lazy="selectin", cascade="all, delete-orphan",
+        order_by="ViajeServicioLinea.orden",
+    )
 
     @property
     def saldo(self) -> Decimal:
@@ -290,6 +310,27 @@ class ViajeServicio(TenantMixin, AuditMixin, Base):
         if self.es_interno or self.estado == ESTADO_SERVICIO_ANULADA:
             return CERO
         return self.valor_total - self.abonado
+
+
+class ViajeServicioLinea(AuditMixin, Base):
+    """Un producto de un servicio de flete: cantidad en una unidad, a un precio por
+    unidad. `valor` = cantidad × precio_unitario redondeado a centavos, y el valor
+    total del servicio es la suma exacta de los `valor` de sus líneas. Sin
+    empresa_id, como `AbonoFlete`: el tenant viene del servicio padre."""
+
+    __tablename__ = "viaje_servicio_lineas"
+
+    servicio_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("viaje_servicios.id", ondelete="CASCADE"), index=True
+    )
+    orden: Mapped[int] = mapped_column(Integer, nullable=False)
+    descripcion: Mapped[str] = mapped_column(String(120), nullable=False)
+    unidad: Mapped[str] = mapped_column(String(10), nullable=False)
+    cantidad: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    precio_unitario: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+
+    servicio: Mapped[ViajeServicio] = relationship(back_populates="lineas")
 
 
 class AbonoFlete(AuditMixin, Base):

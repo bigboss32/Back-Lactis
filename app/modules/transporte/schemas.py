@@ -3,12 +3,14 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, ValidationInfo, field_validator
 
 from app.common.schemas import BaseSchema, TenantRead, a_dos_decimales
 
 Sentido = Literal["ida", "regreso"]
 TipoCobro = Literal["por_kilo", "precio_fijo"]
+# Unidad de un producto del flete; 'fijo' es un valor acordado (cantidad 1)
+UnidadLinea = Literal["kg", "caja", "bulto", "unidad", "fijo"]
 CategoriaGastoVehiculo = Literal[
     "combustible",
     "peajes",
@@ -95,6 +97,46 @@ class AbonoFleteRead(BaseSchema):
 
 
 # ------------------------------------------------------------------ servicios
+# Cantidad y precio de un producto entran con los dos decimales de su columna
+# (Numeric(12, 2) y Numeric(14, 2)), igual que el abono: así lo guardado, lo validado y
+# lo multiplicado son el MISMO número, y `valor = cantidad × precio` se puede rehacer a
+# mano desde lo que muestra la pantalla. Ver `a_dos_decimales` (el `Field` va ANTES del
+# `BeforeValidator`, a propósito). Un 0,004 se redondea a 0,00 y lo rechaza el `gt=0`.
+CantidadDeLinea = Annotated[
+    Decimal,
+    Field(gt=0, max_digits=12, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+PrecioDeLinea = Annotated[
+    Decimal,
+    Field(gt=0, max_digits=14, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+
+# Un flete lleva de 1 a 20 productos
+MAX_LINEAS_SERVICIO = 20
+
+
+class LineaServicioIn(BaseSchema):
+    """Un producto del flete. Para unidad 'fijo' la cantidad es 1 y el precio es el
+    valor acordado; el valor de la línea lo calcula el servidor."""
+
+    descripcion: str = Field(min_length=2, max_length=120)
+    unidad: UnidadLinea = "kg"
+    cantidad: CantidadDeLinea = Decimal("1")
+    precio_unitario: PrecioDeLinea
+
+
+class LineaServicioRead(BaseSchema):
+    id: uuid.UUID
+    orden: int
+    descripcion: str
+    unidad: str
+    cantidad: Decimal
+    precio_unitario: Decimal
+    valor: Decimal
+
+
 class ViajeServicioCreate(BaseSchema):
     sentido: Sentido = "ida"
     tipo_cobro: TipoCobro = "por_kilo"
@@ -103,7 +145,16 @@ class ViajeServicioCreate(BaseSchema):
     es_interno: bool = False
     cliente_id: uuid.UUID | None = None
     cliente_nombre: str | None = Field(default=None, max_length=150)
-    descripcion: str = Field(min_length=2, max_length=200)
+    # VARIOS PRODUCTOS: si vienen, el servidor deriva de ellos el tipo de cobro, los
+    # kilos, la tarifa, el valor total y la descripción, e IGNORA lo que el payload
+    # traiga en esos campos. Va antes de `descripcion` porque esa se valida con él.
+    lineas: list[LineaServicioIn] | None = Field(
+        default=None, min_length=1, max_length=MAX_LINEAS_SERVICIO
+    )
+    # Obligatoria SOLO sin `lineas` (con ellas se arma sola con los productos)
+    descripcion: str | None = Field(
+        default=None, min_length=2, max_length=200, validate_default=True
+    )
     kilos: Decimal | None = Field(default=None, gt=0)
     # Sin tarifa se toma la base del vehículo
     tarifa_kilo: Decimal | None = Field(default=None, ge=0)
@@ -112,6 +163,13 @@ class ViajeServicioCreate(BaseSchema):
     observaciones: str | None = Field(default=None, max_length=500)
     # Pago inmediato: crea el abono automático y deja el servicio pagado
     pagado_de_contado: bool = False
+
+    @field_validator("descripcion")
+    @classmethod
+    def _descripcion_si_no_hay_lineas(cls, valor: str | None, info: ValidationInfo) -> str | None:
+        if valor is None and not info.data.get("lineas"):
+            raise ValueError("La descripción es obligatoria")
+        return valor
 
 
 class ViajeServicioUpdate(BaseSchema):
@@ -124,6 +182,10 @@ class ViajeServicioUpdate(BaseSchema):
     kilos: Decimal | None = Field(default=None, gt=0)
     tarifa_kilo: Decimal | None = Field(default=None, ge=0)
     valor_total: Decimal | None = Field(default=None, gt=0)
+    # Si viene, REEMPLAZA todos los productos del flete (ver `ViajeServicioCreate`)
+    lineas: list[LineaServicioIn] | None = Field(
+        default=None, min_length=1, max_length=MAX_LINEAS_SERVICIO
+    )
     observaciones: str | None = Field(default=None, max_length=500)
 
 
@@ -142,6 +204,8 @@ class ViajeServicioRead(TenantRead):
     saldo: Decimal
     observaciones: str | None
     abonos: list[AbonoFleteRead] = []
+    # Los productos del flete (vacío en los de antes: por kilo o a precio fijo)
+    lineas: list[LineaServicioRead] = []
 
 
 # --------------------------------------------------------------------- viajes
@@ -379,6 +443,7 @@ class ServicioCarteraRead(BaseSchema):
     saldo: Decimal
     estado: str
     abonos: list[AbonoFleteRead] = []
+    lineas: list[LineaServicioRead] = []
 
 
 class CarteraFleteDetalle(BaseSchema):
@@ -407,6 +472,10 @@ class ResumenTransporte(BaseSchema):
     kilometros: Decimal  # solo viajes con ambos odómetros
     ingresos_terceros: Decimal
     ingresos_internos: Decimal
+    # Parte de `ingresos_terceros` que viene de servicios con al menos un producto que NO es
+    # en kilos (cajas, bultos, unidades o valor fijo): su plata no tiene kilos que la expliquen.
+    # Para que un indicador "por kilo" pueda excluirla. 0 si no hay servicios así.
+    ingresos_sin_kilos: Decimal
     total_ingresos: Decimal
     total_pago_conductores: Decimal
     gastos_por_categoria: dict[str, Decimal] = {}

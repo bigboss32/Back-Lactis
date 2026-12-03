@@ -132,8 +132,11 @@ def base_vieja():
 
 def test_la_migracion_es_la_unica_cabeza_y_cuelga_de_la_anterior():
     """Dos cabezas de alembic son un deploy roto en Render (`alembic upgrade head` falla)."""
-    cabezas = ScriptDirectory.from_config(Config(str(BACK / "alembic.ini"))).get_heads()
-    assert cabezas == ["b3f7c1e9a5d2"], f"hay más de una cabeza de migraciones: {cabezas}"
+    script = ScriptDirectory.from_config(Config(str(BACK / "alembic.ini")))
+    cabezas = script.get_heads()
+    assert len(cabezas) == 1, f"hay más de una cabeza de migraciones: {cabezas}"
+    # Esta migración sigue en la cadena (pueden venir otras DESPUÉS; la cabeza ya no es ella)
+    assert "b3f7c1e9a5d2" in {r.revision for r in script.walk_revisions()}
     assert _cargar_migracion().down_revision == "e4a8c1f7b2d9"
 
 

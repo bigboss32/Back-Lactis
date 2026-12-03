@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic import BaseModel
 from sqlalchemy import select
 
 from app.common.service import BaseService, serialize_entity
@@ -22,6 +23,7 @@ from app.modules.transporte.caja_service import (
 )
 from app.modules.transporte.models import (
     COBRO_POR_KILO,
+    COBRO_PRECIO_FIJO,
     ESTADO_SERVICIO_ANULADA,
     ESTADO_SERVICIO_INTERNO,
     ESTADO_SERVICIO_PAGADA,
@@ -33,6 +35,7 @@ from app.modules.transporte.models import (
     METODO_EFECTIVO,
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
+    UNIDAD_KG,
     AbonoFlete,
     MovimientoTurbo,
     Vehiculo,
@@ -41,6 +44,7 @@ from app.modules.transporte.models import (
     VehiculoMantenimiento,
     Viaje,
     ViajeServicio,
+    ViajeServicioLinea,
 )
 from app.modules.transporte.repository import (
     VehiculoDocumentoRepository,
@@ -57,6 +61,7 @@ from app.modules.transporte.schemas import (
     AlertasTransporte,
     CarteraFleteCliente,
     CarteraFleteDetalle,
+    LineaServicioRead,
     ResumenTransporte,
     SerieMensualTransporte,
     ServicioCarteraRead,
@@ -65,10 +70,21 @@ from app.utils.export import pesos
 from app.utils.files import save_upload
 
 CERO = Decimal("0")
+UNO = Decimal("1")
 DOS_DECIMALES = Decimal("0.01")
 # Lo que dice el abono que se crea solo cuando un servicio se registra pagado de contado.
 # Es también cómo se lo reconoce si después corrigen la fecha de salida del viaje.
 OBSERVACION_PAGO_DE_CONTADO = "Pago de contado"
+
+# Lo máximo que cabe en cada columna (Numeric(14, 2) la plata, Numeric(12, 2) los kilos y
+# la tarifa): con varias líneas la plata y los kilos se SUMAN, y una suma que no cabe
+# reventaría en Postgres (22003) con un 500 en vez de decir qué pasó.
+MAXIMO_PLATA = Decimal("999999999999.99")
+MAXIMO_KILOS = Decimal("9999999999.99")
+MAXIMO_DESCRIPCION_SERVICIO = 200
+# Lo que cambiar el cobro de un servicio con varios productos NO puede traer: se edita
+# desde la lista de productos (`lineas`), y esos campos los deriva el servidor.
+CAMPOS_DE_COBRO_DEL_SERVICIO = ("tipo_cobro", "kilos", "tarifa_kilo", "valor_total", "descripcion")
 
 
 def _estado_pago(valor_total: Decimal, abonado: Decimal) -> str:
@@ -401,6 +417,109 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             raise NotFoundError("Servicio no encontrado en este viaje")
         return servicio
 
+    # ------------------------------------------------- varios productos (líneas)
+    def _serializar(self, servicio: ViajeServicio) -> dict[str, Any]:
+        """Lo que se anota en la bitácora: las columnas del servicio y, SOLO si tiene
+        productos, la lista de ellos. Así el cambio de líneas queda en el mismo renglón
+        de la bitácora que el resto del servicio, y la de un servicio sin líneas es la
+        de siempre (ni una llave de más)."""
+        datos = serialize_entity(servicio)
+        if servicio.lineas:
+            datos["lineas"] = [
+                {
+                    "orden": linea.orden,
+                    "descripcion": linea.descripcion,
+                    "unidad": linea.unidad,
+                    "cantidad": float(linea.cantidad),
+                    "precio_unitario": float(linea.precio_unitario),
+                    "valor": float(linea.valor),
+                }
+                for linea in servicio.lineas
+            ]
+        return datos
+
+    @staticmethod
+    def _descripcion_de_lineas(lineas: list[dict[str, Any]]) -> str:
+        """Las descripciones DISTINTAS (sin repetir "Tomate" y "tomate") unidas con
+        " + ", cortadas a 200 caracteres y con "…" al final si hubo que cortar."""
+        vistas: set[str] = set()
+        partes: list[str] = []
+        for linea in lineas:
+            descripcion = linea["descripcion"]
+            if descripcion.casefold() not in vistas:
+                vistas.add(descripcion.casefold())
+                partes.append(descripcion)
+        texto = " + ".join(partes)
+        if len(texto) > MAXIMO_DESCRIPCION_SERVICIO:
+            texto = texto[: MAXIMO_DESCRIPCION_SERVICIO - 1] + "…"
+        return texto
+
+    def _derivar_de_lineas(self, lineas: list[dict[str, Any]]) -> dict[str, Any]:
+        """Del listado de productos sale TODO lo que el servicio guarda:
+
+        - valor de cada línea = cantidad × precio, redondeado a centavos con el mismo
+          `quantize` del servicio por kilo; el total es la suma EXACTA de esos valores
+          (se suman los ya redondeados: lo que se ve en cada renglón es lo que se cobra);
+        - kilos = suma de las cantidades de las líneas en 'kg' (nulo si no hay ninguna);
+        - una sola línea y en kilos queda IDÉNTICA a un servicio por kilo de siempre
+          (tipo_cobro 'por_kilo', con su tarifa); cualquier otra combinación es
+          'precio_fijo' y sin tarifa por kilo.
+        """
+        # `model_dump(exclude_unset=True)` deja por fuera lo que el cliente no mandó de cada
+        # línea (la unidad y la cantidad tienen valor por omisión): se completan aquí.
+        lineas = [
+            {
+                "descripcion": linea["descripcion"],
+                "unidad": linea.get("unidad", UNIDAD_KG),
+                "cantidad": linea.get("cantidad", UNO),
+                "precio_unitario": linea["precio_unitario"],
+            }
+            for linea in lineas
+        ]
+        armadas: list[ViajeServicioLinea] = []
+        total = CERO
+        kilos = CERO
+        hay_kilos = False
+        for orden, linea in enumerate(lineas, start=1):
+            cantidad = Decimal(linea["cantidad"])
+            precio = Decimal(linea["precio_unitario"])
+            valor = (cantidad * precio).quantize(DOS_DECIMALES)
+            if valor > MAXIMO_PLATA:
+                raise BusinessError(
+                    f"El valor de «{linea['descripcion']}» es demasiado grande: "
+                    "revise la cantidad y el precio"
+                )
+            total += valor
+            if linea["unidad"] == UNIDAD_KG:
+                hay_kilos = True
+                kilos += cantidad
+            armadas.append(
+                ViajeServicioLinea(
+                    orden=orden, descripcion=linea["descripcion"], unidad=linea["unidad"],
+                    cantidad=cantidad, precio_unitario=precio, valor=valor,
+                    created_by=self.ctx.user_id, updated_by=self.ctx.user_id,
+                )
+            )
+        if total <= CERO:
+            raise BusinessError("El valor del flete debe ser mayor que cero")
+        if total > MAXIMO_PLATA:
+            raise BusinessError(
+                "El valor total del flete es demasiado grande: revise las cantidades y los precios"
+            )
+        if hay_kilos and kilos > MAXIMO_KILOS:
+            raise BusinessError("Los kilos del flete son demasiados: revise las cantidades")
+        una_sola_en_kilos = len(lineas) == 1 and lineas[0]["unidad"] == UNIDAD_KG
+        if una_sola_en_kilos and Decimal(lineas[0]["precio_unitario"]) > MAXIMO_KILOS:
+            raise BusinessError("El precio por kilo es demasiado grande: revise el precio")
+        return {
+            "lineas": armadas,
+            "valor_total": total,
+            "kilos": kilos if hay_kilos else None,
+            "tarifa_kilo": Decimal(lineas[0]["precio_unitario"]) if una_sola_en_kilos else None,
+            "tipo_cobro": COBRO_POR_KILO if una_sola_en_kilos else COBRO_PRECIO_FIJO,
+            "descripcion": self._descripcion_de_lineas(lineas),
+        }
+
     def _resolver(
         self,
         data: dict[str, Any],
@@ -420,6 +539,17 @@ class ViajeServicioService(BaseService[ViajeServicio]):
 
         es_interno = bool(vigente("es_interno", False))
         data["es_interno"] = es_interno
+        # Un `lineas: null` explícito es lo mismo que no mandarlas
+        lineas_nuevas = data.pop("lineas", None)
+        lineas_guardadas = actual is not None and bool(actual.lineas)
+        # Qué campos de cobro trajo el payload (ANTES de que más abajo se rellenen)
+        cobro_enviado = [
+            campo for campo in CAMPOS_DE_COBRO_DEL_SERVICIO if data.get(campo) is not None
+        ]
+        if es_interno and (lineas_nuevas is not None or lineas_guardadas):
+            raise BusinessError(
+                "El queso propio se registra por kilos: no lleva varios productos"
+            )
         tipo_cobro = vigente("tipo_cobro", COBRO_POR_KILO)
         if es_interno:
             # Queso propio: se valora a tarifa por kilo para medir la
@@ -436,7 +566,21 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             data["cliente_nombre"] = None
         data["tipo_cobro"] = tipo_cobro
 
-        if tipo_cobro == COBRO_POR_KILO:
+        if lineas_nuevas is not None:
+            # VARIOS PRODUCTOS: el servidor deriva el cobro; lo que el payload traiga en
+            # tipo_cobro/kilos/tarifa_kilo/valor_total/descripcion se IGNORA.
+            data.update(self._derivar_de_lineas(lineas_nuevas))
+        elif lineas_guardadas:
+            # Un servicio con productos no se edita por los campos de cobro: se cambian
+            # sus productos. Una edición de solo cliente, sentido u observaciones sigue
+            # valiendo y NO toca las líneas ni el cobro. (Un nulo no cambia nada.)
+            if cobro_enviado:
+                raise BusinessError(
+                    "Este servicio tiene varios productos: edítelos desde la lista de productos"
+                )
+            for campo in CAMPOS_DE_COBRO_DEL_SERVICIO:
+                data[campo] = getattr(actual, campo)
+        elif tipo_cobro == COBRO_POR_KILO:
             kilos = vigente("kilos")
             if kilos is None or Decimal(kilos) <= CERO:
                 raise BusinessError("Un servicio por kilo exige los kilos transportados")
@@ -482,6 +626,34 @@ class ViajeServicioService(BaseService[ViajeServicio]):
                     )
         return data
 
+    # Igual que `BaseService.crear` / `actualizar`, salvo que la bitácora lleva también los
+    # productos del flete (ver `_serializar`). Solo las usan `crear_en_viaje` y
+    # `actualizar_en_viaje`.
+    def crear(self, payload: BaseModel | dict[str, Any]) -> ViajeServicio:
+        data = (
+            payload.model_dump(exclude_unset=True)
+            if isinstance(payload, BaseModel) else dict(payload)
+        )
+        self.validar_crear(data)
+        servicio = self.repo.create(self._prepare_create_data(data))
+        self._audit("crear", servicio.id, None, self._serializar(servicio))
+        return servicio
+
+    def actualizar(
+        self, entity_id: uuid.UUID, payload: BaseModel | dict[str, Any]
+    ) -> ViajeServicio:
+        servicio = self.repo.get_or_fail(entity_id)
+        data = (
+            payload.model_dump(exclude_unset=True)
+            if isinstance(payload, BaseModel) else dict(payload)
+        )
+        self.validar_actualizar(servicio, data)
+        antes = self._serializar(servicio)
+        data["updated_by"] = self.ctx.user_id
+        servicio = self.repo.update(servicio, data)
+        self._audit("editar", servicio.id, antes, self._serializar(servicio))
+        return servicio
+
     def crear_en_viaje(self, viaje_id: uuid.UUID, payload: Any) -> ViajeServicio:
         viaje = self._viajes().get_or_fail(viaje_id)
         self._exigir_en_curso(viaje)
@@ -496,7 +668,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             data["estado"] = ESTADO_SERVICIO_PAGADA
         else:
             data["estado"] = ESTADO_SERVICIO_PENDIENTE
-        servicio = super().crear(data)
+        servicio = self.crear(data)
         if de_contado:
             servicio.abonos.append(
                 AbonoFlete(
@@ -535,7 +707,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             data["estado"] = ESTADO_SERVICIO_INTERNO
         else:
             data["estado"] = _estado_pago(data["valor_total"], servicio.abonado)
-        return super().actualizar(servicio.id, data)
+        return self.actualizar(servicio.id, data)
 
     def eliminar_en_viaje(self, viaje_id: uuid.UUID, servicio_id: uuid.UUID) -> None:
         viaje = self._viajes().get_or_fail(viaje_id)
@@ -546,9 +718,9 @@ class ViajeServicioService(BaseService[ViajeServicio]):
                 "No se puede eliminar un servicio con abonos; "
                 "elimine primero los abonos o anúlelo"
             )
-        antes = serialize_entity(servicio)
-        # Se saca de la relación (el cascade delete-orphan borra la fila): así
-        # los totales del viaje quedan al día en la misma respuesta.
+        antes = self._serializar(servicio)
+        # Se saca de la relación (el cascade delete-orphan borra la fila y sus líneas):
+        # así los totales del viaje quedan al día en la misma respuesta.
         viaje.servicios.remove(servicio)
         self.db.flush()
         self._audit("eliminar", servicio.id, antes, None)
@@ -962,6 +1134,7 @@ class TransporteReporteService:
                 saldo=s.saldo,
                 estado=s.estado,
                 abonos=[AbonoFleteRead.model_validate(a) for a in s.abonos],
+                lineas=[LineaServicioRead.model_validate(linea) for linea in s.lineas],
             )
             for s in servicios
         ]
@@ -1031,6 +1204,7 @@ class TransporteReporteService:
         ingresos_terceros, ingresos_internos, kilos = self.servicios.ingresos_periodo(
             desde, hasta, vehiculo_id
         )
+        ingresos_sin_kilos = self.servicios.ingresos_sin_kilos(desde, hasta, vehiculo_id)
         por_categoria = dict(self.gastos.por_categoria_periodo(desde, hasta, vehiculo_id))
         total_gastos = sum(por_categoria.values(), CERO)
         total_mantenimientos = self.mantenimientos.total_periodo(desde, hasta, vehiculo_id)
@@ -1051,6 +1225,7 @@ class TransporteReporteService:
             kilometros=kilometros,
             ingresos_terceros=ingresos_terceros,
             ingresos_internos=ingresos_internos,
+            ingresos_sin_kilos=ingresos_sin_kilos,
             total_ingresos=total_ingresos,
             total_pago_conductores=total_pago_conductores,
             gastos_por_categoria=por_categoria,

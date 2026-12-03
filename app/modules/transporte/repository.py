@@ -12,12 +12,14 @@ from app.modules.transporte.models import (
     ESTADO_SERVICIO_PARCIAL,
     ESTADO_SERVICIO_PENDIENTE,
     ESTADO_VIAJE_ANULADO,
+    UNIDAD_KG,
     Vehiculo,
     VehiculoDocumento,
     VehiculoGasto,
     VehiculoMantenimiento,
     Viaje,
     ViajeServicio,
+    ViajeServicioLinea,
 )
 
 CERO = Decimal("0")
@@ -144,6 +146,41 @@ class ViajeServicioRepository(BaseRepository[ViajeServicio]):
             )
         ).one()
         return Decimal(fila[0]), Decimal(fila[1]), Decimal(fila[2])
+
+    def ingresos_sin_kilos(
+        self, desde: date, hasta: date, vehiculo_id: uuid.UUID | None = None
+    ) -> Decimal:
+        """Plata de los servicios de TERCEROS que llevan al menos un producto que NO es en
+        kilos (cajas, bultos, unidades o valor fijo), de los viajes que SALIERON en el período.
+
+        Es el pedazo de `ingresos_terceros` que no tiene kilos que lo expliquen: sirve para
+        que un indicador "por kilo" no divida plata de cajas entre kilos que no las cuentan.
+        Cuenta el `valor_total` del servicio ENTERO (también el de un servicio mixto kg + caja:
+        sus kilos son solo los de las líneas en 'kg', así que su plata tampoco se explica solo
+        con ellos). Los mismos filtros que `ingresos_periodo` (empresa, vigente, no anulado, no
+        interno, fechas y vehículo); el tenant lo da el servicio padre, la línea no lo lleva.
+
+        Se suma en Python y no con SUM(): exacto en cualquier motor (sin la deriva de un float).
+        """
+        con_otra_unidad = (
+            select(ViajeServicioLinea.id)
+            .where(
+                ViajeServicioLinea.servicio_id == ViajeServicio.id,
+                ViajeServicioLinea.unidad != UNIDAD_KG,
+            )
+            .exists()
+        )
+        valores = self.db.scalars(
+            select(ViajeServicio.valor_total)
+            .join(Viaje, Viaje.id == ViajeServicio.viaje_id)
+            .where(
+                *self._criterios_vigentes(vehiculo_id),
+                Viaje.fecha_salida.between(desde, hasta),
+                ViajeServicio.estado != ESTADO_SERVICIO_INTERNO,
+                con_otra_unidad,
+            )
+        ).all()
+        return sum((Decimal(valor) for valor in valores), CERO)
 
     def filas_para_serie(
         self, desde: date, hasta: date, vehiculo_id: uuid.UUID | None = None

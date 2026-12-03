@@ -162,7 +162,10 @@ def anular_viaje(
 @router.post(
     "/viajes/{viaje_id}/servicios", response_model=ViajeServicioRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Agregar un flete al viaje (tercero por kilo o precio fijo, o queso propio)",
+    summary=(
+        "Agregar un flete al viaje (tercero por kilo, precio fijo o varios productos con "
+        "`lineas`; o queso propio)"
+    ),
 )
 def crear_servicio(
     viaje_id: uuid.UUID,
@@ -175,7 +178,10 @@ def crear_servicio(
 
 @router.put(
     "/viajes/{viaje_id}/servicios/{servicio_id}", response_model=ViajeServicioRead,
-    summary="Editar un flete (solo con el viaje en curso)",
+    summary=(
+        "Editar un flete (solo con el viaje en curso). `lineas` REEMPLAZA todos sus productos; "
+        "un flete con productos no se edita por kilos, tarifa, valor ni descripción"
+    ),
 )
 def editar_servicio(
     viaje_id: uuid.UUID,
