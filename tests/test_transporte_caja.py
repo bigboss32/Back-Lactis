@@ -532,7 +532,8 @@ def test_un_vehiculo_con_movimientos_no_se_elimina(client, base_datos):
     vehiculo = crear_vehiculo(client, headers)
     mov = movimiento(client, headers, vehiculo["id"], "prestamo", 1000).json()
     r = client.delete(f"{API}/vehiculos/{vehiculo['id']}", headers=headers)
-    assert r.status_code == 422 and "préstamos o pagos" in r.json()["error"]["detail"]
+    # Nombra solo lo que hay (antes decía "préstamos o pagos" aunque no hubiera pagos)
+    assert r.status_code == 422 and "con préstamos en su cuenta" in r.json()["error"]["detail"]
     assert client.delete(f"{API}/caja/movimientos/{mov['id']}", headers=headers).status_code == 204
     assert client.delete(f"{API}/vehiculos/{vehiculo['id']}", headers=headers).status_code == 204
 

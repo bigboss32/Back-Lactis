@@ -4,6 +4,7 @@ Toda cifra de aquí sale de UNA sola lista de hechos (ver `caja_service.py`), as
 que los desgloses suman EXACTO la cifra grande:
 
     caja_final   = caja_inicial + entradas.total - salidas.total
+                   (los ajustes para cuadrar con el banco van dentro de los dos totales)
     saldo(deuda) = prestado + gastos_pagados - pagado
     posicion_neta = caja + por_cobrar - total_deuda
     egresos_por_pagador.total = gastos + conductores + mantenimientos + documentos
@@ -18,8 +19,12 @@ from pydantic import Field, model_validator
 
 from app.common.schemas import BaseSchema, TenantRead
 
+# Los que se registran a mano. Los ajustes para cuadrar con el banco ('ajuste_entra',
+# 'ajuste_sale') NO están aquí a propósito: solo los crea POST /caja/cuadre, que calcula
+# la diferencia con lo que dice Lactis.
 TipoMovimiento = Literal["prestamo", "pago", "aporte", "retiro"]
-# 'proveedor' = a quien se le quedó debiendo un egreso (lo fiado): solo recibe pagos
+# 'proveedor' = a quien se le quedó debiendo un egreso (lo fiado): solo recibe pagos.
+# 'ninguna' (la de los ajustes) tampoco está: nadie la escoge.
 Contraparte = Literal["quesera", "conductor", "admin", "proveedor"]
 Granularidad = Literal["dia", "semana", "mes"]
 
@@ -53,12 +58,40 @@ class MovimientoRead(TenantRead):
     vehiculo_placa: str | None
     vehiculo_nombre: str | None
     fecha: date
+    # 'prestamo' | 'pago' | 'aporte' | 'retiro' | 'ajuste_entra' | 'ajuste_sale'
     tipo: str
-    contraparte: str
+    contraparte: str  # la de un ajuste es 'ninguna' (no es de nadie)
     contraparte_nombre: str | None
     valor: Decimal
-    metodo: str
+    metodo: str  # el de un ajuste es 'ajuste'
     concepto: str | None
+
+
+# ------------------------------------------------------ cuadrar con el banco
+class CuadreCajaCreate(BaseSchema):
+    """"En el banco hay $Y": la diferencia con lo que dice Lactis se anota como un ajuste
+    que deja la caja de ESE vehículo, al cierre de `fecha`, en `saldo_real`."""
+
+    vehiculo_id: uuid.UUID
+    fecha: date  # no puede ser futura
+    saldo_real: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    # Lo que la pantalla le mostró al usuario como caja de Lactis a esa fecha. Si en el
+    # servidor ya es otra cifra (alguien registró algo mientras tanto), no se guarda: la
+    # diferencia que el usuario aprobó ya no sería la que se anotaría.
+    caja_vista: Decimal = Field(max_digits=20, decimal_places=2)
+    concepto: str | None = Field(default=None, max_length=300)
+
+
+class CuadreCajaRead(BaseSchema):
+    """Lo que quedó: el ajuste anotado y las cifras con las que se calculó.
+        diferencia   = saldo_real - caja_antes  (+ entra a la caja, - sale)
+        caja_despues = caja_antes + diferencia = saldo_real"""
+
+    movimiento: MovimientoRead
+    caja_antes: Decimal
+    saldo_real: Decimal
+    diferencia: Decimal
+    caja_despues: Decimal
 
 
 # ---------------------------------------------------------------------- deudas
@@ -96,12 +129,15 @@ class EntradasCaja(BaseSchema):
     cobros_fletes: Decimal  # abonos de clientes (incluye lo pagado de contado)
     prestamos: Decimal
     aportes: Decimal
-    total: Decimal
+    # Ajustes para cuadrar con el banco porque allá había MÁS de lo que decía Lactis
+    ajustes: Decimal
+    total: Decimal  # cobros_fletes + prestamos + aportes + ajustes
 
 
 class SalidasCaja(BaseSchema):
     """Lo que SALIÓ de la caja. Los cuatro primeros son los egresos del vehículo
-    que pagó la caja; los otros dos mueven plata entre la turbo y la quesera."""
+    que pagó la caja; pagos y retiros mueven plata entre la turbo y quien le prestó o
+    la quesera; los ajustes cuadran la caja con el banco (no son un gasto)."""
 
     gastos: Decimal
     pago_conductores: Decimal
@@ -111,7 +147,9 @@ class SalidasCaja(BaseSchema):
     # proveedores de lo que se les quedó debiendo
     pagos_deudas: Decimal
     retiros: Decimal
-    total: Decimal
+    # Ajustes para cuadrar con el banco porque allá había MENOS de lo que decía Lactis
+    ajustes: Decimal
+    total: Decimal  # la suma de todo lo de arriba
 
 
 class EgresosPorPagador(BaseSchema):

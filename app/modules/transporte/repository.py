@@ -151,14 +151,19 @@ class ViajeServicioRepository(BaseRepository[ViajeServicio]):
         self, desde: date, hasta: date, vehiculo_id: uuid.UUID | None = None
     ) -> Decimal:
         """Plata de los servicios de TERCEROS que llevan al menos un producto que NO es en
-        kilos (cajas, bultos, unidades o valor fijo), de los viajes que SALIERON en el período.
+        kilos (cajas, bultos, unidades o valor fijo), o que no tienen kilos (un flete de los
+        de antes, sin productos, a precio fijo y con los kilos en blanco), de los viajes que
+        SALIERON en el período.
 
         Es el pedazo de `ingresos_terceros` que no tiene kilos que lo expliquen: sirve para
         que un indicador "por kilo" no divida plata de cajas entre kilos que no las cuentan.
         Cuenta el `valor_total` del servicio ENTERO (también el de un servicio mixto kg + caja:
         sus kilos son solo los de las líneas en 'kg', así que su plata tampoco se explica solo
-        con ellos). Los mismos filtros que `ingresos_periodo` (empresa, vigente, no anulado, no
-        interno, fechas y vehículo); el tenant lo da el servicio padre, la línea no lo lleva.
+        con ellos). El flete a precio fijo sin kilos cuenta por la misma razón: la misma
+        realidad digitada como producto 'fijo' ya contaba, y escrita a la antigua inflaba el
+        "ingreso por kilo". Uno por kilo o con productos en 'kg' siempre tiene kilos > 0, así
+        que no entra. Los mismos filtros que `ingresos_periodo` (empresa, vigente, no anulado,
+        no interno, fechas y vehículo); el tenant lo da el servicio padre, la línea no lo lleva.
 
         Se suma en Python y no con SUM(): exacto en cualquier motor (sin la deriva de un float).
         """
@@ -177,7 +182,7 @@ class ViajeServicioRepository(BaseRepository[ViajeServicio]):
                 *self._criterios_vigentes(vehiculo_id),
                 Viaje.fecha_salida.between(desde, hasta),
                 ViajeServicio.estado != ESTADO_SERVICIO_INTERNO,
-                con_otra_unidad,
+                or_(con_otra_unidad, func.coalesce(ViajeServicio.kilos, 0) <= 0),
             )
         ).all()
         return sum((Decimal(valor) for valor in valores), CERO)
@@ -264,17 +269,20 @@ class ViajeServicioRepository(BaseRepository[ViajeServicio]):
         self, cliente_id: uuid.UUID | None = None, cliente_nombre: str | None = None
     ) -> list[ViajeServicio]:
         """Servicios con saldo (pendiente/parcial) de UN cliente, del viaje más
-        antiguo al más reciente. El nombre del ocasional se compara NORMALIZADO
+        antiguo al más reciente. El nombre del ocasional se compara con LA MISMA
+        clave con que `cartera_ocasionales` agrupa (`clave_nombre` a los dos lados)
         y viaja como parámetro (`literal`), nunca pegado al SQL: lo escribe el
-        usuario."""
+        usuario. Con otra clave de un solo lado (antes se le juntaban los espacios
+        de adentro solo al buscado), «Don  Pedro» salía en la cartera con su saldo
+        y su detalle salía vacío."""
         criterios = self._criterios_cartera()
         if cliente_id is not None:
             criterios.append(ViajeServicio.cliente_id == cliente_id)
         else:
-            buscado = " ".join((cliente_nombre or "").split())
             criterios.append(ViajeServicio.cliente_id.is_(None))
             criterios.append(
-                clave_nombre(ViajeServicio.cliente_nombre) == clave_nombre(literal(buscado))
+                clave_nombre(ViajeServicio.cliente_nombre)
+                == clave_nombre(literal(cliente_nombre or ""))
             )
         return list(
             self.db.scalars(
@@ -391,6 +399,19 @@ class VehiculoMantenimientoRepository(BaseRepository[VehiculoMantenimiento]):
                 )
             ).all()
         )
+
+    def vigilados(self, vehiculo_id: uuid.UUID | None = None) -> list[VehiculoMantenimiento]:
+        """El último que anuncia el próximo por (vehículo, tipo): el único que vigilan las
+        alertas. Los anteriores del mismo vehículo y tipo ya se reemplazaron (su «próximo»
+        ya se hizo): ni alertan ni se marcan vencidos en la lista."""
+        vistos: set[tuple] = set()
+        ultimos = []
+        for mant in self.con_proximo(vehiculo_id):
+            clave = (mant.vehiculo_id, mant.tipo)
+            if clave not in vistos:
+                vistos.add(clave)
+                ultimos.append(mant)
+        return ultimos
 
 
 class VehiculoDocumentoRepository(BaseRepository[VehiculoDocumento]):

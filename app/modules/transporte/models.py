@@ -79,6 +79,19 @@ MOV_RETIRO = "retiro"  # sale de la caja; utilidades que se lleva la quesera
 TIPOS_MOVIMIENTO = (MOV_PRESTAMO, MOV_PAGO, MOV_APORTE, MOV_RETIRO)
 # Los que mueven una deuda llevan contraparte; aporte y retiro son siempre de la quesera.
 TIPOS_CON_DEUDA = (MOV_PRESTAMO, MOV_PAGO)
+# AJUSTES PARA CUADRAR CON EL BANCO: cuando lo que hay de verdad en el banco no es lo que
+# dice la caja de Lactis (p. ej. al recibir la turbo con datos de otra persona), la
+# diferencia se anota aparte para que la caja quede en lo real. SOLO mueven la caja: no
+# son de nadie (no tocan ninguna deuda) y no son un ingreso ni un gasto (no tocan la
+# utilidad de los viajes). No se registran por el POST de movimientos de siempre, sino
+# con "Cuadrar con el banco" (`MovimientoTurboService.cuadrar`), que calcula la diferencia.
+MOV_AJUSTE_ENTRA = "ajuste_entra"  # en el banco había MÁS de lo que decía Lactis: entra
+MOV_AJUSTE_SALE = "ajuste_sale"  # en el banco había MENOS: sale de la caja
+TIPOS_AJUSTE = (MOV_AJUSTE_ENTRA, MOV_AJUSTE_SALE)
+# Lo que se manda en el filtro "Qué fue" para traer los dos ajustes juntos
+TIPO_FILTRO_AJUSTES = "ajuste"
+# Cómo se anota el "método" de un ajuste: no es efectivo ni transferencia, es un cuadre
+METODO_AJUSTE = "ajuste"
 
 CONTRAPARTE_QUESERA = "quesera"
 CONTRAPARTE_CONDUCTOR = "conductor"
@@ -94,6 +107,9 @@ CONTRAPARTES = (
 )
 # Las que son una deuda por nombre (sin directorio): cada chofer y cada proveedor
 CONTRAPARTES_CON_NOMBRE = (CONTRAPARTE_CONDUCTOR, CONTRAPARTE_PROVEEDOR)
+# La de un ajuste para cuadrar con el banco: no es de nadie. NO está en `CONTRAPARTES`
+# (nadie la escoge al registrar un movimiento) y ninguna deuda se arma con ella.
+CONTRAPARTE_NINGUNA = "ninguna"
 # A quién le debe la turbo un egreso que NO pagó la caja, según quién lo puso
 CONTRAPARTE_DEL_PAGADOR = {
     PAGADOR_CONDUCTOR: CONTRAPARTE_CONDUCTOR,
@@ -452,14 +468,19 @@ class MovimientoTurbo(TenantMixin, AuditMixin, Base):
     `caja_service.py`). Por eso un movimiento no se edita —se borra y se vuelve a
     registrar, como un abono— y no hay un saldo que pueda quedar desactualizado.
 
-    | tipo     | caja | deuda de la turbo con la contraparte |
-    | prestamo |  +   | sube                                  |
-    | pago     |  −   | baja (nunca por debajo de cero)       |
-    | aporte   |  +   | no cambia                             |
-    | retiro   |  −   | no cambia                             |
+    | tipo         | caja | deuda de la turbo con la contraparte |
+    | prestamo     |  +   | sube                                  |
+    | pago         |  −   | baja (nunca por debajo de cero)       |
+    | aporte       |  +   | no cambia                             |
+    | retiro       |  −   | no cambia                             |
+    | ajuste_entra |  +   | no cambia (contraparte 'ninguna')     |
+    | ajuste_sale  |  −   | no cambia (contraparte 'ninguna')     |
 
     A un proveedor ('proveedor') solo se le hace `pago`: él no le presta plata a la
     turbo, solo le fió un gasto (la deuda la sube el egreso fiado, no un préstamo).
+
+    Los ajustes (`TIPOS_AJUSTE`) cuadran la caja con lo que de verdad hay en el banco;
+    solo los crea "Cuadrar con el banco" y no cuentan en la utilidad de ningún viaje.
     """
 
     __tablename__ = "transporte_movimientos"

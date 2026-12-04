@@ -2,9 +2,9 @@
 
 La caja no se guarda: se reconstruye sumando lo que ya existe. Cada cosa que mueve
 plata (un abono de un cliente, un gasto, el pago del conductor, un mantenimiento, un
-documento, un movimiento de la cuenta) se convierte en un `Hecho` con su fecha, y TODO
-lo demás —caja al corte, deuda por contraparte, flujo del período, gráficas— se calcula
-sobre esa MISMA lista. Así no hay dos consultas que puedan contar distinto, y los
+documento, un movimiento de la cuenta, un ajuste para cuadrar con el banco) se convierte
+en un `Hecho` con su fecha, y TODO lo demás —caja al corte, deuda por contraparte, flujo
+del período, gráficas— se calcula sobre esa MISMA lista. Así no hay dos consultas que puedan contar distinto, y los
 desgloses suman exacto la cifra grande por construcción.
 
 Los criterios de "qué cuenta" (no borrado, no anulado, viaje vivo) se IMPORTAN de los
@@ -61,7 +61,9 @@ class Hecho:
     """Algo que movió (o debe) plata de la turbo un día concreto."""
 
     fecha: date
-    tipo: str  # 'cobro' | 'egreso' | 'prestamo' | 'pago' | 'aporte' | 'retiro'
+    # 'cobro' | 'egreso' | 'prestamo' | 'pago' | 'aporte' | 'retiro' | 'ajuste_entra' |
+    # 'ajuste_sale' (los dos últimos: lo que se anotó para cuadrar con el banco)
+    tipo: str
     valor: Decimal
     vehiculo_id: uuid.UUID
     # Egreso: categoría de gasto, o 'pago_conductor' / 'mantenimiento' / 'documento'
@@ -70,7 +72,9 @@ class Hecho:
     # quedó fiado)
     pagador: str = PAGADOR_CAJA
     # A quién se le debe: el prestamista de un préstamo, el que recibe un pago, o el
-    # que puso la plata (o fió) un egreso que no pagó la caja. Null en lo demás.
+    # que puso la plata (o fió) un egreso que no pagó la caja. Null en lo demás. (Un
+    # movimiento siempre trae la suya: un aporte o retiro dice 'quesera' y un ajuste
+    # 'ninguna', pero en ellos no se mira porque no tocan ninguna deuda.)
     contraparte: str | None = None
     # Solo del chofer o del proveedor (una deuda por nombre)
     nombre: str | None = None

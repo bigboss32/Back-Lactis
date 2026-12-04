@@ -42,6 +42,11 @@ def client(db_session):
         try:
             yield db_session
             db_session.commit()
+            # Como en producción, donde cada petición tiene su propia sesión: la siguiente
+            # no puede ver objetos viejos de esta. Sin esto, un `Viaje` que el recolector
+            # de basura todavía no había barrido respondía con su lista de gastos vieja, y
+            # la prueba pasaba o fallaba según el orden en que xdist repartía las pruebas.
+            db_session.expire_all()
         except Exception:
             db_session.rollback()
             raise

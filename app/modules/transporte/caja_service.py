@@ -4,7 +4,8 @@ y cómo ha ido cambiando.
 TODO sale de la lista de hechos de `caja_repository.py` (cobros, egresos y movimientos),
 así que los desgloses suman exacto la cifra grande:
 
-    caja      = cobros + préstamos + aportes - egresos pagados con la caja - pagos - retiros
+    caja      = cobros + préstamos + aportes + ajustes que entran
+                - egresos pagados con la caja - pagos - retiros - ajustes que salen
     deuda(c)  = préstamos de c + gastos que c puso de su bolsillo (o que le quedaron
                 debiendo, si c es un proveedor: lo fiado) - pagos a c
     posición  = caja + por cobrar - deuda total
@@ -14,7 +15,9 @@ SUPUESTOS que conviene saber (están dichos también en la pantalla):
     (quedó debiendo a un proveedor), salió de la caja.
   · El pago del conductor sale de la caja el día que sale el viaje.
   · La caja es "lo que debería haber" según lo registrado: si el efectivo real es otro,
-    falta registrar algo (un préstamo, un retiro, un gasto).
+    falta registrar algo (un préstamo, un retiro, un gasto) o, si no se sabe qué fue, se
+    puede "Cuadrar con el banco": la diferencia queda anotada aparte como un ajuste que
+    solo mueve la caja (no cambia la utilidad de los viajes ni las deudas).
 """
 import unicodedata
 import uuid
@@ -30,6 +33,7 @@ from sqlalchemy import select
 
 from app.common.service import BaseService
 from app.core.exceptions import BusinessError
+from app.core.fechas import hoy_colombia
 from app.core.pagination import PageParams
 from app.modules.transporte.caja_repository import (
     HECHO_COBRO,
@@ -43,19 +47,26 @@ from app.modules.transporte.caja_repository import (
 )
 from app.modules.transporte.caja_schemas import (
     CajaTurbo,
+    CuadreCajaCreate,
+    CuadreCajaRead,
     DeudaTurbo,
     EgresosPorPagador,
     EntradasCaja,
     EstadoCajaTurbo,
+    MovimientoRead,
     PuntoCajaTurbo,
     SalidasCaja,
 )
 from app.modules.transporte.models import (
     CONTRAPARTE_ADMIN,
     CONTRAPARTE_CONDUCTOR,
+    CONTRAPARTE_NINGUNA,
     CONTRAPARTE_PROVEEDOR,
     CONTRAPARTE_QUESERA,
     CONTRAPARTES_CON_NOMBRE,
+    METODO_AJUSTE,
+    MOV_AJUSTE_ENTRA,
+    MOV_AJUSTE_SALE,
     MOV_APORTE,
     MOV_PAGO,
     MOV_PRESTAMO,
@@ -64,6 +75,8 @@ from app.modules.transporte.models import (
     PAGADOR_CONDUCTOR,
     PAGADOR_PROVEEDOR,
     PAGADOR_QUESERA,
+    TIPO_FILTRO_AJUSTES,
+    TIPOS_AJUSTE,
     MovimientoTurbo,
     Vehiculo,
 )
@@ -91,6 +104,25 @@ SIN_NOMBRE = "(sin nombre)"
 
 # Lo que le dice el servidor a quien intenta prestar, aportar o retirar con un proveedor
 MENSAJE_PROVEEDOR_SOLO_PAGO = "A un proveedor solo se le paga lo que se le quedó debiendo"
+
+# Cuadrar con el banco
+CENTAVO = Decimal("0.01")
+# Lo que cabe en la columna `valor` (Numeric(14, 2)) de un movimiento
+MAXIMO_VALOR_MOVIMIENTO = Decimal("999999999999.99")
+MENSAJE_CUADRE_FUTURO = "La fecha del cuadre no puede ser futura"
+MENSAJE_AJUSTE_SOLO_CON_CUADRE = (
+    "Un ajuste para cuadrar con el banco se registra con «Cuadrar con el banco»"
+)
+
+
+def mensaje_cuadre_posterior(fecha_posterior: date) -> str:
+    """Lo que se le dice a quien cuadra un día anterior a otro cuadre ya guardado (la
+    pantalla dice lo mismo antes de dejarlo guardar)."""
+    return (
+        f"Ya hay un cuadre con el banco del {fecha_posterior.strftime('%d/%m/%Y')}. Si "
+        "anota este, la caja de ese día dejará de cuadrar. Elimine primero ese ajuste o "
+        "cuadre con una fecha igual o posterior"
+    )
 
 
 # ----------------------------------------------------------------- nombres y tramos
@@ -154,9 +186,9 @@ def siguiente_tramo(inicio: date, granularidad: str) -> date:
 # --------------------------------------------------------- qué hace cada hecho
 def efecto_en_caja(hecho: Hecho) -> Decimal:
     """Cuánto sube (+) o baja (−) el efectivo de la turbo."""
-    if hecho.tipo in (HECHO_COBRO, MOV_PRESTAMO, MOV_APORTE):
+    if hecho.tipo in (HECHO_COBRO, MOV_PRESTAMO, MOV_APORTE, MOV_AJUSTE_ENTRA):
         return hecho.valor
-    if hecho.tipo in (MOV_PAGO, MOV_RETIRO):
+    if hecho.tipo in (MOV_PAGO, MOV_RETIRO, MOV_AJUSTE_SALE):
         return -hecho.valor
     if hecho.tipo == HECHO_EGRESO:
         # Lo que pagó el chofer o la quesera, o quedó fiado con un proveedor, no sale
@@ -166,7 +198,8 @@ def efecto_en_caja(hecho: Hecho) -> Decimal:
 
 
 def efecto_en_deuda(hecho: Hecho) -> Decimal:
-    """Cuánto sube (+) o baja (−) lo que la turbo debe, sea a quien sea."""
+    """Cuánto sube (+) o baja (−) lo que la turbo debe, sea a quien sea. Un aporte, un
+    retiro o un ajuste para cuadrar con el banco no dejan deuda con nadie: 0."""
     if hecho.tipo == MOV_PRESTAMO:
         return hecho.valor
     if hecho.tipo == MOV_PAGO:
@@ -280,8 +313,9 @@ class CajaTurboService:
         self, hechos: list[Hecho], hasta: date | None, vehiculo_id: uuid.UUID | None
     ) -> Decimal:
         """Cartera de fletes AL CORTE: lo facturado de los viajes que ya habían salido
-        menos los abonos recibidos hasta esa fecha. Al día de hoy da lo mismo que la
-        tarjeta 'por cobrar' del resumen."""
+        menos los abonos recibidos hasta esa fecha. Al día de hoy puede ser MENOS que la
+        tarjeta 'por cobrar' del resumen y que la cartera: esas cuentan también los fletes
+        de viajes con salida después de hoy (aquí entran cuando llega su fecha)."""
         abonado: dict[uuid.UUID, Decimal] = defaultdict(lambda: CERO)
         for hecho in hechos:
             if hecho.tipo == HECHO_COBRO and hecho.servicio_id is not None:
@@ -336,9 +370,9 @@ class CajaTurboService:
     def _flujo(
         hechos: list[Hecho],
     ) -> tuple[EntradasCaja, SalidasCaja, EgresosPorPagador]:
-        cobros = prestamos = aportes = CERO
+        cobros = prestamos = aportes = ajustes_entran = CERO
         gastos = pago_conductores = mantenimientos = documentos = CERO
-        pagos = retiros = CERO
+        pagos = retiros = ajustes_salen = CERO
         por_pagador = {
             PAGADOR_CAJA: CERO, PAGADOR_CONDUCTOR: CERO, PAGADOR_QUESERA: CERO,
             PAGADOR_PROVEEDOR: CERO,
@@ -354,6 +388,10 @@ class CajaTurboService:
                 pagos += h.valor
             elif h.tipo == MOV_RETIRO:
                 retiros += h.valor
+            elif h.tipo == MOV_AJUSTE_ENTRA:
+                ajustes_entran += h.valor
+            elif h.tipo == MOV_AJUSTE_SALE:
+                ajustes_salen += h.valor
             elif h.tipo == HECHO_EGRESO:
                 por_pagador[h.pagador] += h.valor
                 if h.pagador != PAGADOR_CAJA:
@@ -366,16 +404,24 @@ class CajaTurboService:
                     documentos += h.valor
                 else:
                     gastos += h.valor
+            else:
+                # Un tipo que no se reparte en ningún renglón descuadraría los totales
+                # contra la caja (que sí lo cuenta, o revienta, en `efecto_en_caja`)
+                raise ValueError(f"tipo de hecho desconocido: {h.tipo}")
         return (
             EntradasCaja(
                 cobros_fletes=cobros, prestamos=prestamos, aportes=aportes,
-                total=cobros + prestamos + aportes,
+                ajustes=ajustes_entran,
+                total=cobros + prestamos + aportes + ajustes_entran,
             ),
             SalidasCaja(
                 gastos=gastos, pago_conductores=pago_conductores,
                 mantenimientos=mantenimientos, documentos=documentos,
-                pagos_deudas=pagos, retiros=retiros,
-                total=gastos + pago_conductores + mantenimientos + documentos + pagos + retiros,
+                pagos_deudas=pagos, retiros=retiros, ajustes=ajustes_salen,
+                total=(
+                    gastos + pago_conductores + mantenimientos + documentos + pagos
+                    + retiros + ajustes_salen
+                ),
             ),
             EgresosPorPagador(
                 caja=por_pagador[PAGADOR_CAJA],
@@ -494,9 +540,9 @@ def sin_dejar_deudas_en_negativo(
 
 # ----------------------------------------------------------------- movimientos
 class MovimientoTurboService(BaseService[MovimientoTurbo]):
-    """Registrar y borrar préstamos, pagos, aportes y retiros de la cuenta de la turbo.
-    No se editan: se borra y se vuelve a registrar (como un abono). A un proveedor (lo
-    fiado) solo se le registran pagos."""
+    """Registrar y borrar préstamos, pagos, aportes y retiros de la cuenta de la turbo, y
+    cuadrar la caja con el banco (`cuadrar`). No se editan: se borra y se vuelve a
+    registrar (como un abono). A un proveedor (lo fiado) solo se le registran pagos."""
 
     repository_cls = MovimientoTurboRepository
     modulo = "transporte"
@@ -506,6 +552,10 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
 
     def crear(self, payload: BaseModel | dict[str, Any]) -> MovimientoTurbo:
         data = payload.model_dump() if isinstance(payload, BaseModel) else dict(payload)
+        if data["tipo"] in TIPOS_AJUSTE:
+            # El esquema de entrada ya no los deja pasar; esto cuida a quien llame con un
+            # dict. Un ajuste sin la cuenta de la diferencia sería una cifra inventada.
+            raise BusinessError(MENSAJE_AJUSTE_SOLO_CON_CUADRE)
         VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(data["vehiculo_id"])
 
         data.setdefault("contraparte", CONTRAPARTE_QUESERA)
@@ -550,9 +600,101 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
                 f"{quien} ({pesos(saldo)})"
             )
 
+    # ------------------------------------------------------ cuadrar con el banco
+    def cuadrar(self, payload: CuadreCajaCreate) -> CuadreCajaRead:
+        """"En el banco hay $Y": la diferencia con la caja que dice Lactis (la de ESE
+        vehículo al cierre de `fecha`, la MISMA cifra que da GET /caja/estado) se anota
+        como un ajuste que deja la caja en lo real. Solo mueve la caja: no es un ingreso
+        ni un gasto (la utilidad de los viajes no cambia) ni es de nadie (las deudas no
+        cambian). Si después aparece de dónde salió la diferencia, se borra el ajuste y
+        se registra lo que fue. No se cuadra un día anterior a otro cuadre ya guardado de
+        la misma turbo: lo dejaría descuadrado (`_exigir_que_no_haya_cuadre_despues`)."""
+        vehiculo_id, fecha = payload.vehiculo_id, payload.fecha
+        VehiculoRepository(self.db, self.ctx.empresa_id).get_or_fail(vehiculo_id)
+        # "Hoy" es el de Colombia: el servidor corre en UTC y de 7 p. m. a medianoche
+        # ya está en mañana (dejaría pasar un cuadre con fecha de mañana)
+        if fecha > hoy_colombia():
+            raise BusinessError(MENSAJE_CUADRE_FUTURO)
+        # Se toma la cuenta ANTES de leer la caja: dos "Guardar" seguidos (un doble clic,
+        # dos pestañas) no pueden anotar dos veces la misma diferencia. El segundo espera
+        # y encuentra la caja ya cuadrada, distinta de la que vio: se rechaza.
+        bloquear_cuenta(self.db, self.ctx, [vehiculo_id])
+        self._exigir_que_no_haya_cuadre_despues(vehiculo_id, fecha)
+        caja = self._caja().estado(fecha, vehiculo_id).caja
+        el_dia = fecha.strftime("%d/%m/%Y")
+        if caja != payload.caja_vista:
+            # Lo que el usuario aprobó fue una diferencia contra la cifra que vio: si la
+            # caja ya es otra, ese ajuste no la dejaría en lo que hay en el banco
+            raise BusinessError(
+                f"La caja cambió mientras cuadraba: ahora Lactis dice {pesos(caja)} al "
+                f"{el_dia}. Revise la diferencia y vuelva a guardar"
+            )
+        # Solo la forma ("250000.00" y no "250000"): las dos ya vienen en centavos
+        caja = caja.quantize(CENTAVO)
+        saldo_real = payload.saldo_real.quantize(CENTAVO)
+        diferencia = saldo_real - caja
+        if diferencia == CERO:
+            raise BusinessError(
+                f"La caja ya cuadra con el banco al {el_dia}: no hay nada que ajustar"
+            )
+        if abs(diferencia) > MAXIMO_VALOR_MOVIMIENTO:
+            # No cabe en la columna: Postgres lo rechazaría con un error sin explicación
+            raise BusinessError(
+                f"La diferencia con el banco ({pesos(abs(diferencia))}) es demasiado grande "
+                "para anotarla en un solo ajuste. Revise la cifra del banco"
+            )
+        concepto = payload.concepto or (
+            f"Ajuste para cuadrar con el banco: en el banco había {pesos(saldo_real)} y "
+            f"Lactis decía {pesos(caja)}"
+        )
+        # `super().crear` y no `self.crear`: ese es el de los movimientos a mano, que no
+        # deja pasar un ajuste. La auditoría es la misma de cualquier movimiento.
+        movimiento = super().crear({
+            "vehiculo_id": vehiculo_id,
+            "fecha": fecha,
+            "tipo": MOV_AJUSTE_ENTRA if diferencia > CERO else MOV_AJUSTE_SALE,
+            "contraparte": CONTRAPARTE_NINGUNA,
+            "contraparte_nombre": None,
+            "valor": abs(diferencia),
+            "metodo": METODO_AJUSTE,
+            "concepto": concepto,
+        })
+        return CuadreCajaRead(
+            movimiento=MovimientoRead.model_validate(movimiento),
+            caja_antes=caja,
+            saldo_real=saldo_real,
+            diferencia=diferencia,
+            caja_despues=caja + diferencia,
+        )
+
+    def _exigir_que_no_haya_cuadre_despues(self, vehiculo_id: uuid.UUID, fecha: date) -> None:
+        """Un cuadre con fecha ANTERIOR a otro ya guardado descuadraría ese otro: el ajuste
+        nuevo corre la caja de todos los días siguientes, también la del día que ya se
+        había dejado igual al banco. Cuadrar hoy y después el día en que se recibió la
+        turbo restaba dos veces el mismo faltante, sin que nadie se enterara.
+
+        Los ajustes del mismo día o de antes no estorban: la caja que se lee ya los
+        incluye, y el nuevo se mide contra ella."""
+        posterior = self.db.scalar(
+            select(MovimientoTurbo.fecha)
+            .where(
+                MovimientoTurbo.empresa_id == self.ctx.empresa_id,
+                MovimientoTurbo.vehiculo_id == vehiculo_id,
+                MovimientoTurbo.tipo.in_(TIPOS_AJUSTE),
+                MovimientoTurbo.deleted_at.is_(None),
+                MovimientoTurbo.fecha > fecha,
+            )
+            .order_by(MovimientoTurbo.fecha.desc())
+            .limit(1)
+        )
+        if posterior is not None:
+            raise BusinessError(mensaje_cuadre_posterior(posterior))
+
     def validar_eliminar(self, obj: MovimientoTurbo) -> None:
         """Borrar un préstamo que ya se pagó dejaría la deuda en negativo: primero hay
-        que borrar los pagos que sobran."""
+        que borrar los pagos que sobran. Lo demás (también un ajuste para cuadrar con el
+        banco, que no toca ninguna deuda) se borra sin más: la caja vuelve a quedar como
+        estaba antes de él."""
         if obj.tipo != MOV_PRESTAMO:
             return
         bloquear_cuenta(self.db, self.ctx, [obj.vehiculo_id])
@@ -576,8 +718,20 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
             extra.append(MovimientoTurbo.fecha >= desde)
         if hasta:
             extra.append(MovimientoTurbo.fecha <= hasta)
+        if tipo == TIPO_FILTRO_AJUSTES:
+            # "Ajustes con el banco" en la pantalla: los que entran y los que salen
+            extra.append(MovimientoTurbo.tipo.in_(TIPOS_AJUSTE))
+            tipo = None
         return self.repo.list_paginated(
             params, search=search,
             filters={"vehiculo_id": vehiculo_id, "tipo": tipo, "contraparte": contraparte},
             extra_criteria=extra,
+            # Varios movimientos del mismo día son comunes (pagos, un retiro, el ajuste
+            # del cuadre): sin desempate, Postgres puede ordenarlos distinto en cada
+            # página y uno saldría repetido mientras otro no sale nunca.
+            order_by=(
+                MovimientoTurbo.fecha.desc(),
+                MovimientoTurbo.created_at.desc(),
+                MovimientoTurbo.id.desc(),
+            ),
         )

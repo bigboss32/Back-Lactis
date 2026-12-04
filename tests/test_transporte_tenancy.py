@@ -3,6 +3,7 @@ su cartera y sus alertas son de UNA empresa; la otra no ve ni un peso, ni
 puede colarse por los endpoints de escritura o los reportes."""
 from datetime import date, timedelta
 
+from app.core.fechas import hoy_colombia
 from tests.conftest import auth_headers
 
 API = "/api/v1/transporte"
@@ -51,7 +52,7 @@ def _montar_operacion(client, headers):
     r = client.post(
         f"{API}/documentos",
         json={"vehiculo_id": vehiculo["id"], "tipo": "soat",
-              "fecha_vencimiento": (date.today() + timedelta(days=10)).isoformat()},
+              "fecha_vencimiento": (hoy_colombia() + timedelta(days=10)).isoformat()},
         headers=headers,
     )
     assert r.status_code == 201, r.text

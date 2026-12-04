@@ -7,6 +7,7 @@ contabilidad de la quesera, como el precedente de reventa.
 from datetime import date, timedelta
 from uuid import uuid4
 
+from app.core.fechas import hoy_colombia
 from tests.conftest import auth_headers
 
 API = "/api/v1/transporte"
@@ -726,7 +727,7 @@ def test_cartera_agrupa_por_cliente_y_ordena_por_saldo(client, base_datos):
 def test_alertas_de_documentos_por_dias(client, base_datos):
     headers = auth_headers(client, "admin.a")
     vehiculo = crear_vehiculo(client, headers)
-    hoy = date.today()
+    hoy = hoy_colombia()
 
     def crear_documento(tipo, vence_en_dias):
         r = client.post(
@@ -765,7 +766,7 @@ def test_alertas_de_documentos_por_dias(client, base_datos):
 def test_alertas_de_mantenimiento_por_fecha_y_odometro(client, base_datos):
     headers = auth_headers(client, "admin.a")
     vehiculo = crear_vehiculo(client, headers, odometro_actual="10000")
-    hoy = date.today()
+    hoy = hoy_colombia()
 
     def crear_mantenimiento(**campos):
         r = client.post(

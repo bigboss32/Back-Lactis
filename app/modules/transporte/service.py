@@ -14,9 +14,18 @@ from sqlalchemy import select
 
 from app.common.service import BaseService, serialize_entity
 from app.core.exceptions import BusinessError, ConflictError, NotFoundError
+from app.core.fechas import hoy_colombia
 from app.core.pagination import PageParams
+from app.modules.clientes.models import Cliente
 from app.modules.clientes.repository import ClienteRepository
-from app.modules.transporte.caja_repository import HECHO_EGRESO, CajaRepository
+from app.modules.empresas.models import Empresa
+from app.modules.transporte.caja_repository import (
+    HECHO_EGRESO,
+    RUBRO_DOCUMENTO,
+    RUBRO_MANTENIMIENTO,
+    RUBROS_NO_GASTO,
+    CajaRepository,
+)
 from app.modules.transporte.caja_service import (
     normalizar_nombre,
     sin_dejar_deudas_en_negativo,
@@ -33,10 +42,15 @@ from app.modules.transporte.models import (
     ESTADO_VIAJE_EN_CURSO,
     ESTADO_VIAJE_FINALIZADO,
     METODO_EFECTIVO,
+    MOV_APORTE,
+    MOV_PAGO,
+    MOV_PRESTAMO,
+    MOV_RETIRO,
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
     PAGADOR_PROVEEDOR,
     PAGADORES_CON_NOMBRE,
+    TIPOS_AJUSTE,
     UNIDAD_KG,
     AbonoFlete,
     MovimientoTurbo,
@@ -95,6 +109,69 @@ MENSAJE_FALTA_PROVEEDOR = (
     "Escriba a quién se le quedó debiendo (la bomba, el taller…): así se sabe a quién "
     "se le debe"
 )
+MENSAJE_ABONO_FUTURO = "La fecha del abono no puede ser futura"
+# Cómo se nombra cada movimiento de la cuenta en el mensaje de no poder borrar el vehículo
+NOMBRES_DE_MOVIMIENTO = (
+    (MOV_PRESTAMO, "préstamos"),
+    (MOV_PAGO, "pagos"),
+    (MOV_APORTE, "aportes"),
+    (MOV_RETIRO, "retiros"),
+)
+
+
+def _enumerar(nombres: list[str]) -> str:
+    """"préstamos", "préstamos y pagos", "préstamos, pagos y aportes"."""
+    if len(nombres) <= 1:
+        return "".join(nombres)
+    return ", ".join(nombres[:-1]) + " y " + nombres[-1]
+
+
+def _buscar_cliente(
+    db, empresa_id: uuid.UUID, cliente_id: uuid.UUID, *, incluir_eliminados: bool = False
+) -> Cliente:
+    """El cliente del directorio, SIEMPRE de esta empresa (aísla el tenant). Con
+    `incluir_eliminados` se encuentra también uno que borraron del directorio: el que un
+    flete ya tenía guardado sigue siendo su cliente, y sin esto ese flete no se podía
+    corregir ni abrir su detalle en la cartera (un 404 «Cliente no encontrado» siempre)."""
+    cliente = db.scalars(
+        ClienteRepository(db, empresa_id)
+        .base_query(incluir_eliminados=incluir_eliminados)
+        .where(Cliente.id == cliente_id)
+    ).first()
+    if cliente is None:
+        raise NotFoundError("Cliente no encontrado")
+    return cliente
+
+
+def _bloquear_fletes(db, empresa_id: uuid.UUID, *criterios: Any) -> list[ViajeServicio]:
+    """Relee los fletes con SELECT ... FOR UPDATE antes de mirar o tocar su `abonado`.
+
+    Sin esto dos abonos a la vez sobre el mismo flete (dos pestañas, el dueño y el chofer)
+    se pisan: los dos leen el `abonado` viejo, los dos pasan la guardia del saldo, quedan
+    DOS filas de abono y el `abonado` dice uno solo. La caja suma las filas y la cartera la
+    columna: el cobro sale doble en la caja y la cartera dice que no se debe nada. Lo mismo
+    entre un abono y la edición, la anulación o el borrado que miran `abonado` para dejarse
+    hacer: el segundo espera al primero y decide con lo que el primero dejó.
+
+    Los mismos dos detalles de `_bloquear` en reventa: `populate_existing` (sin él
+    SQLAlchemy devuelve el objeto que ya tenía en memoria, con los valores de ANTES de
+    esperar el candado) y que las relaciones del flete sean selectin y no joined (con un
+    LEFT JOIN de por medio Postgres rechaza el FOR UPDATE con 0A000). En orden de id, para
+    que dos que toman varios no se esperen el uno al otro para siempre. SQLite descarta el
+    FOR UPDATE en silencio: la suite no delata nada de esto."""
+    return list(
+        db.scalars(
+            select(ViajeServicio)
+            .where(
+                ViajeServicio.empresa_id == empresa_id,
+                ViajeServicio.deleted_at.is_(None),
+                *criterios,
+            )
+            .order_by(ViajeServicio.id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        ).all()
+    )
 
 
 def _estado_pago(valor_total: Decimal, abonado: Decimal) -> str:
@@ -209,31 +286,67 @@ class VehiculoService(BaseService[Vehiculo]):
             raise BusinessError(
                 "No se puede eliminar un vehículo con viajes registrados"
             )
-        if self.db.scalar(
-            select(MovimientoTurbo.id)
-            .where(
-                MovimientoTurbo.empresa_id == self.ctx.empresa_id,
-                MovimientoTurbo.vehiculo_id == obj.id,
-                MovimientoTurbo.deleted_at.is_(None),
+        tipos_vivos = set(
+            self.db.scalars(
+                select(MovimientoTurbo.tipo)
+                .where(
+                    MovimientoTurbo.empresa_id == self.ctx.empresa_id,
+                    MovimientoTurbo.vehiculo_id == obj.id,
+                    MovimientoTurbo.deleted_at.is_(None),
+                )
+                .distinct()
             )
-            .limit(1)
-        ):
+        )
+        if tipos_vivos:
+            # El mensaje nombra SOLO lo que la cuenta tiene: decirle "préstamos o pagos" a
+            # un vehículo que solo tiene un aporte (o un retiro, o ajustes) lo manda a buscar
+            # movimientos que no existen.
+            nombres = [nombre for tipo, nombre in NOMBRES_DE_MOVIMIENTO if tipo in tipos_vivos]
+            if tipos_vivos & set(TIPOS_AJUSTE):
+                nombres.append("ajustes para cuadrar con el banco")
+            que = "esos ajustes" if tipos_vivos <= set(TIPOS_AJUSTE) else "esos movimientos"
             raise BusinessError(
-                "No se puede eliminar un vehículo con préstamos o pagos en su cuenta; "
-                "elimine primero esos movimientos"
+                f"No se puede eliminar un vehículo con {_enumerar(nombres) or 'movimientos'} "
+                f"en su cuenta; elimine primero {que}"
             )
-        # Un gasto general (sin viaje) que puso el chofer o la quesera, o que quedó fiado
-        # con un proveedor, es plata que la turbo debe: borrar el vehículo la haría
-        # desaparecer de la cuenta del vehículo pero NO de la cuenta general, y nadie
-        # sabría por qué no cuadra.
-        if any(
-            hecho.tipo == HECHO_EGRESO and hecho.pagador != PAGADOR_CAJA
+        # Un gasto general (sin viaje), un mantenimiento o un documento es plata que salió
+        # (o que la turbo debe): borrar el vehículo la haría desaparecer de la cuenta del
+        # vehículo pero NO de la cuenta de todos los vehículos ni del resumen, y nadie
+        # sabría por qué no cuadra. Da igual quién lo pagó; si lo puso otro o quedó fiado,
+        # el mensaje dice además que esa plata se debe.
+        egresos = [
+            hecho
             for hecho in CajaRepository(self.db, self.ctx.empresa_id).hechos(None, obj.id)
-        ):
+            if hecho.tipo == HECHO_EGRESO
+        ]
+        if any(hecho.pagador != PAGADOR_CAJA for hecho in egresos):
             raise BusinessError(
                 "No se puede eliminar un vehículo con gastos, mantenimientos o documentos "
                 "que pagó el chofer o la quesera, o que quedaron fiados: la turbo debe esa "
                 "plata. Elimine primero esos registros"
+            )
+        if egresos:
+            rubros = {hecho.rubro for hecho in egresos}
+            clases = [
+                clase
+                for clase, hay in (
+                    ("gastos", any(rubro not in RUBROS_NO_GASTO for rubro in rubros)),
+                    ("mantenimientos", RUBRO_MANTENIMIENTO in rubros),
+                    ("documentos", RUBRO_DOCUMENTO in rubros),
+                )
+                if hay
+            ]
+            # Pasarlos a otro vehículo solo se ofrece si la pantalla lo permite: un
+            # mantenimiento o un documento se edita con su vehículo; un gasto general no.
+            como = (
+                "Elimine primero esos registros"
+                if "gastos" in clases
+                else "Elimine primero esos registros o páselos a otro vehículo"
+            )
+            raise BusinessError(
+                f"No se puede eliminar un vehículo con {_enumerar(clases) or 'egresos'} "
+                "pagados por la caja: esa plata seguiría contando en la caja y en el resumen "
+                f"de todos los vehículos sin un vehículo que la explique. {como}"
             )
 
 
@@ -263,6 +376,18 @@ class ViajeService(BaseService[Viaje]):
     def crear(self, payload: Any) -> Viaje:
         data = payload.model_dump(exclude_unset=True)
         self._vehiculos().get_or_fail(data["vehiculo_id"])
+        # Serializa la numeración por empresa, igual que ventas: sin esto dos viajes creados
+        # a la vez leen el mismo max(numero) y el segundo revienta en el índice único
+        # (uq_viaje_numero) con un 500, y el viaje que se digitó no queda guardado.
+        # FOR NO KEY UPDATE (key_share=True): choca consigo mismo y con el de ventas, así que
+        # la numeración sigue en fila, pero NO con el FOR KEY SHARE que toma cualquier INSERT
+        # con empresa_id: un pago o un cuadre que ya bloqueó el vehículo no queda trancado
+        # en un ciclo con la creación del viaje.
+        self.db.execute(
+            select(Empresa.id)
+            .where(Empresa.id == self.ctx.empresa_id)
+            .with_for_update(key_share=True)
+        )
         data["numero"] = self.repo.siguiente_numero()
         data["estado"] = ESTADO_VIAJE_EN_CURSO
         return super().crear(data)
@@ -329,6 +454,9 @@ class ViajeService(BaseService[Viaje]):
         pide expresamente (`con_abonos`): ese cobro deja de contar en la caja y en la cartera,
         porque todo lo de plata ignora los viajes borrados, y queda anotado en la auditoría."""
         viaje = self.repo.get_or_fail(entity_id)
+        # Lo cobrado se lee con los fletes tomados: un abono que llega a la vez no se cuela
+        # entre esta lectura y el borrado (ver `_bloquear_fletes`).
+        _bloquear_fletes(self.db, self.ctx.empresa_id, ViajeServicio.viaje_id == viaje.id)
         cobrado = self._cobrado_de(viaje)
         self._eliminar_con_abonos = con_abonos
         try:
@@ -351,7 +479,9 @@ class ViajeService(BaseService[Viaje]):
         viaje = self.repo.get_or_fail(viaje_id)
         if viaje.estado != ESTADO_VIAJE_EN_CURSO:
             raise BusinessError("Solo se puede finalizar un viaje en curso")
-        fecha_regreso = payload.fecha_regreso or date.today()
+        # Sin fecha, la de HOY en Colombia: el servidor corre en UTC y desde las 7 p. m.
+        # su `date.today()` ya es mañana (el viaje quedaba con un regreso que no ha pasado)
+        fecha_regreso = payload.fecha_regreso or hoy_colombia()
         self._validar_coherencia(
             viaje.fecha_salida, fecha_regreso, viaje.odometro_salida, payload.odometro_regreso
         )
@@ -385,6 +515,8 @@ class ViajeService(BaseService[Viaje]):
         viaje = self.repo.get_or_fail(viaje_id)
         if viaje.estado == ESTADO_VIAJE_ANULADO:
             raise BusinessError("El viaje ya está anulado")
+        # Los abonos se miran con los fletes tomados (ver `_bloquear_fletes`)
+        _bloquear_fletes(self.db, self.ctx.empresa_id, ViajeServicio.viaje_id == viaje.id)
         if any(Decimal(s.abonado) > CERO for s in viaje.servicios_vigentes):
             raise BusinessError("No se puede anular un viaje con abonos registrados")
         antes = {"estado": viaje.estado}
@@ -440,6 +572,23 @@ class ViajeServicioService(BaseService[ViajeServicio]):
         if servicio is None:
             raise NotFoundError("Servicio no encontrado en este viaje")
         return servicio
+
+    def _bloquear(self, servicio_id: uuid.UUID) -> ViajeServicio:
+        """El flete releído y tomado (FOR UPDATE) hasta que termine la transacción: lo que
+        se decida sobre su `abonado` se decide con lo último guardado (ver
+        `_bloquear_fletes`). Si ya estaba en memoria, es ESE mismo objeto, refrescado."""
+        fletes = _bloquear_fletes(self.db, self.ctx.empresa_id, ViajeServicio.id == servicio_id)
+        if not fletes:
+            raise NotFoundError("ViajeServicio no encontrado")
+        return fletes[0]
+
+    @staticmethod
+    def _exigir_viaje_vivo(servicio: ViajeServicio, que_no: str) -> None:
+        """Borrar un viaje no toca sus fletes, pero toda la plata (la caja, la cartera, el
+        resumen) ignora los de un viaje borrado: un abono ahí era un cobro que la pantalla
+        daba por guardado y que no aparecía en ninguna parte."""
+        if servicio.viaje.deleted_at is not None:
+            raise BusinessError(f"El viaje de este flete fue eliminado: {que_no}")
 
     # ------------------------------------------------- varios productos (líneas)
     def _serializar(self, servicio: ViajeServicio) -> dict[str, Any]:
@@ -618,6 +767,13 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             data["kilos"] = Decimal(kilos)
             data["tarifa_kilo"] = Decimal(tarifa)
             data["valor_total"] = (Decimal(kilos) * Decimal(tarifa)).quantize(DOS_DECIMALES)
+            # Los kilos y la tarifa caben cada uno en su columna, pero el producto puede no
+            # caber en la de la plata (un cero de más): en Postgres sería un 500 sin decir qué
+            # cifra está mal. Igual que `_derivar_de_lineas`.
+            if data["valor_total"] > MAXIMO_PLATA:
+                raise BusinessError(
+                    "El valor del flete es demasiado grande: revise los kilos y la tarifa"
+                )
         else:
             valor_total = vigente("valor_total")
             if valor_total is None or Decimal(valor_total) <= CERO:
@@ -633,15 +789,23 @@ class ViajeServicioService(BaseService[ViajeServicio]):
                     "nombre del ocasional"
                 )
             if cliente_id:
-                # Valida que exista Y que sea de esta empresa (aísla el tenant)
-                cliente = ClienteRepository(self.db, self.ctx.empresa_id).get_or_fail(
-                    cliente_id
+                # Valida que exista Y que sea de esta empresa (aísla el tenant). El que el
+                # flete ya tenía guardado se encuentra aunque después lo hayan borrado del
+                # directorio: si no, ese flete no se podía corregir nunca más (ni sus
+                # observaciones). Uno NUEVO sí tiene que estar vivo.
+                cliente = _buscar_cliente(
+                    self.db, self.ctx.empresa_id, cliente_id,
+                    incluir_eliminados=actual is not None and cliente_id == actual.cliente_id,
                 )
                 # Se guarda el nombre como quedó en el directorio para mostrarlo
                 # sin otra vuelta a la base
                 if "cliente_id" in data and not data.get("cliente_nombre"):
                     data["cliente_nombre"] = cliente.nombre
             else:
+                if "cliente_nombre" in data:
+                    # Sin espacios de sobra: «Don  Pedro» y «Don Pedro» son el mismo
+                    # ocasional y la cartera los agrupa por su nombre
+                    data["cliente_nombre"] = normalizar_nombre(cliente_nombre)
                 abonado = Decimal(actual.abonado) if actual is not None else CERO
                 if not de_contado and Decimal(data["valor_total"]) > abonado:
                     raise BusinessError(
@@ -709,7 +873,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
     ) -> ViajeServicio:
         viaje = self._viajes().get_or_fail(viaje_id)
         self._exigir_en_curso(viaje)
-        servicio = self._servicio_de(viaje, servicio_id)
+        servicio = self._bloquear(self._servicio_de(viaje, servicio_id).id)
         if servicio.estado == ESTADO_SERVICIO_ANULADA:
             raise BusinessError("No se puede modificar un servicio anulado")
         data = payload.model_dump(exclude_unset=True)
@@ -736,7 +900,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
     def eliminar_en_viaje(self, viaje_id: uuid.UUID, servicio_id: uuid.UUID) -> None:
         viaje = self._viajes().get_or_fail(viaje_id)
         self._exigir_en_curso(viaje)
-        servicio = self._servicio_de(viaje, servicio_id)
+        servicio = self._bloquear(self._servicio_de(viaje, servicio_id).id)
         if Decimal(servicio.abonado) > CERO:
             raise BusinessError(
                 "No se puede eliminar un servicio con abonos; "
@@ -752,7 +916,7 @@ class ViajeServicioService(BaseService[ViajeServicio]):
     def anular_en_viaje(self, viaje_id: uuid.UUID, servicio_id: uuid.UUID) -> ViajeServicio:
         viaje = self._viajes().get_or_fail(viaje_id)
         self._exigir_en_curso(viaje)
-        servicio = self._servicio_de(viaje, servicio_id)
+        servicio = self._bloquear(self._servicio_de(viaje, servicio_id).id)
         if servicio.estado == ESTADO_SERVICIO_ANULADA:
             raise BusinessError("El servicio ya está anulado")
         if Decimal(servicio.abonado) > CERO:
@@ -767,7 +931,9 @@ class ViajeServicioService(BaseService[ViajeServicio]):
     # ----------------------------------------------------------------- abonos
     # SIEMPRE permitidos con el viaje finalizado: la cartera se cobra después.
     def registrar_abono(self, servicio_id: uuid.UUID, payload: Any) -> ViajeServicio:
-        servicio = self.repo.get_or_fail(servicio_id)
+        # Tomado: dos abonos a la vez no pasan los dos la guardia del saldo
+        servicio = self._bloquear(servicio_id)
+        self._exigir_viaje_vivo(servicio, "ya no recibe abonos")
         if servicio.estado == ESTADO_SERVICIO_ANULADA:
             raise BusinessError("El servicio está anulado")
         if servicio.es_interno:
@@ -776,6 +942,10 @@ class ViajeServicioService(BaseService[ViajeServicio]):
             )
         if servicio.viaje.estado == ESTADO_VIAJE_ANULADO:
             raise BusinessError("El viaje está anulado")
+        # Un abono es plata que YA llegó: con fecha futura la cartera lo daba por cobrado
+        # mientras la caja de hoy no lo tenía. "Hoy" es el de Colombia, no el del servidor.
+        if payload.fecha > hoy_colombia():
+            raise BusinessError(MENSAJE_ABONO_FUTURO)
         valor = Decimal(payload.valor)
         if valor > servicio.saldo:
             # pesos() y no "{:,.0f}": el formato con coma es gringo y
@@ -804,7 +974,8 @@ class ViajeServicioService(BaseService[ViajeServicio]):
 
     def eliminar_abono(self, servicio_id: uuid.UUID, abono_id: uuid.UUID) -> ViajeServicio:
         """Elimina un abono mal registrado: baja el abonado y recalcula el estado."""
-        servicio = self.repo.get_or_fail(servicio_id)
+        servicio = self._bloquear(servicio_id)
+        self._exigir_viaje_vivo(servicio, "sus abonos ya no se pueden eliminar")
         abono = next((a for a in servicio.abonos if a.id == abono_id), None)
         if abono is None:
             raise NotFoundError("Abono no encontrado")
@@ -991,10 +1162,18 @@ class VehiculoMantenimientoService(BaseService[VehiculoMantenimiento]):
             extra.append(VehiculoMantenimiento.fecha >= desde)
         if hasta:
             extra.append(VehiculoMantenimiento.fecha <= hasta)
-        return self.repo.list_paginated(
+        items, total = self.repo.list_paginated(
             params, search=search,
             filters={"vehiculo_id": vehiculo_id, "tipo": tipo}, extra_criteria=extra,
         )
+        # Un «próximo» que ya se hizo (hay otro más reciente del mismo vehículo y tipo) no es
+        # vigente ni vencido: la lista no le pone chip de urgencia. Se decide con TODOS los
+        # registros, no con la página: el más reciente puede estar en otra o fuera del filtro.
+        vigilados = {mant.id for mant in self.repo.vigilados(vehiculo_id)}
+        for item in items:
+            tiene_proximo = item.proxima_fecha is not None or item.proximo_odometro is not None
+            item.reemplazado = tiene_proximo and item.id not in vigilados
+        return items, total
 
     def adjuntar_archivo(self, entity_id: uuid.UUID, file: UploadFile) -> VehiculoMantenimiento:
         mantenimiento = self.repo.get_or_fail(entity_id)
@@ -1142,7 +1321,11 @@ class TransporteReporteService:
         if cliente_id is None and not (cliente_nombre or "").strip():
             raise BusinessError("Indique el cliente: cliente_id o cliente_nombre")
         if cliente_id is not None:
-            cliente = ClienteRepository(self.db, self.ctx.empresa_id).get_or_fail(cliente_id)
+            # Aunque lo hayan borrado del directorio: si todavía debe fletes, la cartera lo
+            # lista, y su detalle tiene que abrir (es donde se le abona)
+            cliente = _buscar_cliente(
+                self.db, self.ctx.empresa_id, cliente_id, incluir_eliminados=True
+            )
             nombre = cliente.nombre
         else:
             nombre = " ".join(cliente_nombre.split())
@@ -1279,8 +1462,11 @@ class TransporteReporteService:
         (vehículo, tipo): la renovación es un registro nuevo y sin este filtro
         las vigencias viejas alertarían eternamente. Igual con el último
         mantenimiento por (vehículo, tipo) que anuncia el próximo.
+
+        "Hoy" es el de Colombia: el servidor corre en UTC y desde las 7 p. m. su
+        `date.today()` ya es mañana (un SOAT que vence hoy salía «vencido»).
         """
-        hoy = date.today()
+        hoy = hoy_colombia()
 
         documentos: list[AlertaDocumento] = []
         vistos: set[tuple[uuid.UUID, str]] = set()
@@ -1311,12 +1497,7 @@ class TransporteReporteService:
         documentos.sort(key=lambda alerta: alerta.dias_restantes)
 
         mantenimientos: list[AlertaMantenimiento] = []
-        vistos = set()
-        for mant in self.mantenimientos.con_proximo(vehiculo_id):
-            clave = (mant.vehiculo_id, mant.tipo)
-            if clave in vistos:
-                continue
-            vistos.add(clave)
+        for mant in self.mantenimientos.vigilados(vehiculo_id):
             dias_restantes = (
                 (mant.proxima_fecha - hoy).days if mant.proxima_fecha is not None else None
             )

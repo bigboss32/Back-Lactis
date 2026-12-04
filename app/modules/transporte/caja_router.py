@@ -1,8 +1,9 @@
 """Endpoints de la caja y las deudas de la turbo, y del análisis del tablero.
 
 Se montan bajo el mismo prefijo /transporte y piden los mismos permisos del módulo:
-leer es `consultar`, registrar un movimiento es `crear` y borrarlo es `eliminar` (borrar
-plata registrada pide 'eliminar', como los abonos).
+leer es `consultar`, registrar un movimiento (o cuadrar la caja con el banco, que anota
+uno) es `crear` y borrarlo es `eliminar` (borrar plata registrada pide 'eliminar', como
+los abonos).
 """
 import uuid
 from datetime import date
@@ -16,6 +17,8 @@ from app.modules.transporte.analisis_service import AnalisisTransporteService
 from app.modules.transporte.caja_schemas import (
     AnalisisTransporte,
     CajaTurbo,
+    CuadreCajaCreate,
+    CuadreCajaRead,
     EstadoCajaTurbo,
     MovimientoCreate,
     MovimientoRead,
@@ -54,7 +57,7 @@ def estado_caja(
 
 @router.get(
     "/caja/movimientos", response_model=Page[MovimientoRead],
-    summary="Préstamos, pagos, aportes y retiros de la cuenta de la turbo",
+    summary="Préstamos, pagos, aportes, retiros y ajustes con el banco de la cuenta de la turbo",
 )
 def listar_movimientos(
     db: DbSession,
@@ -62,7 +65,11 @@ def listar_movimientos(
     params: PageParams = Depends(page_params),
     search: str | None = Query(None, description="Concepto o nombre del chofer o del proveedor"),
     vehiculo_id: uuid.UUID | None = Query(None),
-    tipo: str | None = Query(None, description="prestamo | pago | aporte | retiro"),
+    tipo: str | None = Query(
+        None,
+        description="prestamo | pago | aporte | retiro | ajuste_entra | ajuste_sale | "
+        "ajuste (los dos ajustes con el banco juntos)",
+    ),
     contraparte: str | None = Query(
         None, description="quesera | conductor | admin | proveedor (lo fiado)"
     ),
@@ -87,6 +94,20 @@ def crear_movimiento(
     ctx: RequestContext = Depends(require_permission("transporte", "crear")),
 ) -> MovimientoRead:
     return MovimientoTurboService(db, ctx).crear(payload)
+
+
+@router.post(
+    "/caja/cuadre", response_model=CuadreCajaRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Cuadrar la caja con el banco: anota la diferencia como un ajuste que solo "
+    "mueve la caja (no la utilidad ni las deudas)",
+)
+def cuadrar_caja(
+    payload: CuadreCajaCreate,
+    db: DbSession,
+    ctx: RequestContext = Depends(require_permission("transporte", "crear")),
+) -> CuadreCajaRead:
+    return MovimientoTurboService(db, ctx).cuadrar(payload)
 
 
 @router.delete(

@@ -96,7 +96,10 @@ class BaseRepository(Generic[ModelT]):
 
         if order_by is None:
             order_by = getattr(self.model, self.default_order_by).desc()
-        stmt = stmt.order_by(order_by).offset(params.offset).limit(params.page_size)
+        # Acepta un criterio o varios: con varios, el servicio da un orden TOTAL (un
+        # desempate), y una fila empatada no sale en dos páginas ni en ninguna.
+        criterios = order_by if isinstance(order_by, (list, tuple)) else (order_by,)
+        stmt = stmt.order_by(*criterios).offset(params.offset).limit(params.page_size)
         items = list(self.db.scalars(stmt).all())
         return items, total
 

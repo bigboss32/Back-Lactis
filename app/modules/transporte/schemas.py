@@ -28,6 +28,35 @@ TipoMantenimiento = Literal["preventivo", "correctivo"]
 # proveedor ('proveedor': la bomba, el taller…). Ver `PagadoPorMixin`.
 Pagador = Literal["caja", "conductor", "quesera", "proveedor"]
 
+# LA PLATA, LOS KILOS Y LA TARIFA ENTRAN CON LA FORMA DE SU COLUMNA: Numeric(14, 2) la
+# plata, Numeric(12, 2) los kilos y la tarifa. Sin esto:
+#   · un tercer decimal se guardaba redondeado, pero el servicio multiplicaba el CRUDO:
+#     10,005 kg × $1.000 se guardaba "10,01 kg" y "$10.005", y el renglón no da;
+#   · una cifra que no cabe (un cero de más) llegaba hasta el INSERT y en Postgres
+#     reventaba con 22003: un 500 en vez de un mensaje.
+# Igual que el abono y las líneas de abajo, con `a_dos_decimales`; el `Field` va ANTES
+# del `BeforeValidator` a propósito (lo explica ese docstring).
+PlataPositiva = Annotated[
+    Decimal,
+    Field(gt=0, max_digits=14, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+PlataNoNegativa = Annotated[
+    Decimal,
+    Field(ge=0, max_digits=14, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+KilosPositivos = Annotated[
+    Decimal,
+    Field(gt=0, max_digits=12, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+TarifaKilo = Annotated[
+    Decimal,
+    Field(ge=0, max_digits=12, decimal_places=2),
+    BeforeValidator(a_dos_decimales),
+]
+
 
 # ------------------------------------------------------------------ vehículos
 class VehiculoCreate(BaseSchema):
@@ -36,8 +65,8 @@ class VehiculoCreate(BaseSchema):
     marca: str | None = Field(default=None, max_length=80)
     linea: str | None = Field(default=None, max_length=80)
     anio: int | None = Field(default=None, ge=1950, le=2100)
-    capacidad_kg: Decimal | None = Field(default=None, gt=0)
-    tarifa_kilo: Decimal = Field(default=Decimal("0"), ge=0)
+    capacidad_kg: KilosPositivos | None = None
+    tarifa_kilo: TarifaKilo = Decimal("0")
     odometro_actual: Decimal = Field(default=Decimal("0"), ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
 
@@ -48,8 +77,8 @@ class VehiculoUpdate(BaseSchema):
     marca: str | None = Field(default=None, max_length=80)
     linea: str | None = Field(default=None, max_length=80)
     anio: int | None = Field(default=None, ge=1950, le=2100)
-    capacidad_kg: Decimal | None = Field(default=None, gt=0)
-    tarifa_kilo: Decimal | None = Field(default=None, ge=0)
+    capacidad_kg: KilosPositivos | None = None
+    tarifa_kilo: TarifaKilo | None = None
     # La corrección MANUAL del odómetro va por aquí (el flujo normal solo sube)
     odometro_actual: Decimal | None = Field(default=None, ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
@@ -156,11 +185,11 @@ class ViajeServicioCreate(BaseSchema):
     descripcion: str | None = Field(
         default=None, min_length=2, max_length=200, validate_default=True
     )
-    kilos: Decimal | None = Field(default=None, gt=0)
+    kilos: KilosPositivos | None = None
     # Sin tarifa se toma la base del vehículo
-    tarifa_kilo: Decimal | None = Field(default=None, ge=0)
+    tarifa_kilo: TarifaKilo | None = None
     # Solo para precio fijo (en por_kilo lo calcula el servicio)
-    valor_total: Decimal | None = Field(default=None, gt=0)
+    valor_total: PlataPositiva | None = None
     observaciones: str | None = Field(default=None, max_length=500)
     # Pago inmediato: crea el abono automático y deja el servicio pagado
     pagado_de_contado: bool = False
@@ -180,9 +209,9 @@ class ViajeServicioUpdate(BaseSchema):
     cliente_id: uuid.UUID | None = None
     cliente_nombre: str | None = Field(default=None, max_length=150)
     descripcion: str | None = Field(default=None, min_length=2, max_length=200)
-    kilos: Decimal | None = Field(default=None, gt=0)
-    tarifa_kilo: Decimal | None = Field(default=None, ge=0)
-    valor_total: Decimal | None = Field(default=None, gt=0)
+    kilos: KilosPositivos | None = None
+    tarifa_kilo: TarifaKilo | None = None
+    valor_total: PlataPositiva | None = None
     # Si viene, REEMPLAZA todos los productos del flete (ver `ViajeServicioCreate`)
     lineas: list[LineaServicioIn] | None = Field(
         default=None, min_length=1, max_length=MAX_LINEAS_SERVICIO
@@ -216,7 +245,7 @@ class ViajeCreate(BaseSchema):
     origen: str = Field(min_length=2, max_length=120)
     destino: str = Field(min_length=2, max_length=120)
     conductor_nombre: str | None = Field(default=None, max_length=150)
-    pago_conductor: Decimal = Field(default=Decimal("0"), ge=0)
+    pago_conductor: PlataNoNegativa = Decimal("0")
     odometro_salida: Decimal | None = Field(default=None, ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
 
@@ -228,7 +257,7 @@ class ViajeUpdate(BaseSchema):
     origen: str | None = Field(default=None, min_length=2, max_length=120)
     destino: str | None = Field(default=None, min_length=2, max_length=120)
     conductor_nombre: str | None = Field(default=None, max_length=150)
-    pago_conductor: Decimal | None = Field(default=None, ge=0)
+    pago_conductor: PlataNoNegativa | None = None
     odometro_salida: Decimal | None = Field(default=None, ge=0)
     odometro_regreso: Decimal | None = Field(default=None, ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
@@ -283,7 +312,7 @@ class ViajeGastoCreate(BaseSchema):
     fecha: date
     categoria: CategoriaGastoVehiculo
     concepto: str | None = Field(default=None, max_length=200)
-    valor: Decimal = Field(gt=0)
+    valor: PlataPositiva
     odometro: Decimal | None = Field(default=None, ge=0)
     pagado_por: Pagador = "caja"
     # Solo si pagó el chofer o quedó fiado. Del chofer: en un gasto de viaje, sin
@@ -304,7 +333,7 @@ class VehiculoGastoUpdate(BaseSchema):
     fecha: date | None = None
     categoria: CategoriaGastoVehiculo | None = None
     concepto: str | None = Field(default=None, max_length=200)
-    valor: Decimal | None = Field(default=None, gt=0)
+    valor: PlataPositiva | None = None
     odometro: Decimal | None = Field(default=None, ge=0)
     pagado_por: Pagador | None = None
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
@@ -341,7 +370,7 @@ class MantenimientoCreate(BaseSchema):
     descripcion: str = Field(min_length=2, max_length=200)
     taller: str | None = Field(default=None, max_length=150)
     odometro: Decimal | None = Field(default=None, ge=0)
-    valor: Decimal = Field(default=Decimal("0"), ge=0)
+    valor: PlataNoNegativa = Decimal("0")
     proximo_odometro: Decimal | None = Field(default=None, ge=0)
     proxima_fecha: date | None = None
     pagado_por: Pagador = "caja"
@@ -356,7 +385,7 @@ class MantenimientoUpdate(BaseSchema):
     descripcion: str | None = Field(default=None, min_length=2, max_length=200)
     taller: str | None = Field(default=None, max_length=150)
     odometro: Decimal | None = Field(default=None, ge=0)
-    valor: Decimal | None = Field(default=None, ge=0)
+    valor: PlataNoNegativa | None = None
     proximo_odometro: Decimal | None = Field(default=None, ge=0)
     proxima_fecha: date | None = None
     pagado_por: Pagador | None = None
@@ -376,6 +405,9 @@ class MantenimientoRead(TenantRead):
     adjunto_url: str | None
     pagado_por: str
     pagado_por_nombre: str | None
+    # Solo lo llena el listado: True si su «próximo» ya lo reemplazó otro más reciente del
+    # mismo vehículo y tipo (las alertas ya no lo vigilan)
+    reemplazado: bool = False
 
 
 # ------------------------------------------------------------------ documentos
@@ -389,7 +421,7 @@ class DocumentoCreate(BaseSchema):
     numero: str | None = Field(default=None, max_length=50)
     fecha_expedicion: date | None = None
     fecha_vencimiento: date
-    valor: Decimal = Field(default=Decimal("0"), ge=0)
+    valor: PlataNoNegativa = Decimal("0")
     pagado_por: Pagador = "caja"
     # Obligatorio si pagó el chofer o quedó fiado ('proveedor'): a quién se le debe
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
@@ -402,7 +434,7 @@ class DocumentoUpdate(BaseSchema):
     numero: str | None = Field(default=None, max_length=50)
     fecha_expedicion: date | None = None
     fecha_vencimiento: date | None = None
-    valor: Decimal | None = Field(default=None, ge=0)
+    valor: PlataNoNegativa | None = None
     pagado_por: Pagador | None = None
     pagado_por_nombre: str | None = Field(default=None, max_length=150)
 
@@ -481,7 +513,8 @@ class ResumenTransporte(BaseSchema):
     ingresos_terceros: Decimal
     ingresos_internos: Decimal
     # Parte de `ingresos_terceros` que viene de servicios con al menos un producto que NO es
-    # en kilos (cajas, bultos, unidades o valor fijo): su plata no tiene kilos que la expliquen.
+    # en kilos (cajas, bultos, unidades o valor fijo), o de un flete de los de antes a precio
+    # fijo y sin kilos: su plata no tiene kilos que la expliquen.
     # Para que un indicador "por kilo" pueda excluirla. 0 si no hay servicios así.
     ingresos_sin_kilos: Decimal
     total_ingresos: Decimal
