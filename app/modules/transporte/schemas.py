@@ -293,9 +293,11 @@ class ViajeRead(TenantRead):
     utilidad: Decimal
     saldo_cartera: Decimal
     # La plata del viaje, en efectivo: lo cobrado de verdad y de quién salió cada
-    # gasto (o a quién se le quedó debiendo). total_gastos_viaje = pago_conductor +
-    # gastos_pagados_caja + puesto_por_conductor + puesto_por_quesera +
-    # puesto_por_proveedor.
+    # gasto (o a quién se le quedó debiendo). Los SEIS pedazos:
+    #   total_gastos_viaje = pago_conductor + gastos_pagados_caja + puesto_por_conductor
+    #                        + puesto_por_quesera + puesto_por_proveedor + viaticos_gastados
+    #   caja_del_viaje = total_cobrado - pago_conductor - gastos_pagados_caja
+    #                    - viaticos_entregados + viaticos_devueltos
     total_cobrado: Decimal
     gastos_pagados_caja: Decimal
     puesto_por_conductor: Decimal
@@ -303,6 +305,15 @@ class ViajeRead(TenantRead):
     # Gastos del viaje que quedaron fiados (nadie los ha pagado; la turbo los debe)
     puesto_por_proveedor: Decimal
     caja_del_viaje: Decimal
+    # Los viáticos del viaje (ver «Viáticos del viaje»):
+    #   viaticos_saldo = viaticos_entregados - viaticos_gastados - viaticos_devueltos
+    #                  = viaticos_por_devolver - viaticos_puesto_de_mas
+    viaticos_entregados: Decimal  # lo que la caja le entregó al conductor
+    viaticos_gastados: Decimal  # gastos del viaje pagados con esa plata
+    viaticos_devueltos: Decimal  # lo que el conductor devolvió a la caja
+    viaticos_saldo: Decimal
+    viaticos_por_devolver: Decimal  # lo que tiene sin gastar (si el saldo es > 0)
+    viaticos_puesto_de_mas: Decimal  # lo que puso de su bolsillo (si el saldo es < 0)
 
 
 # --------------------------------------------------------- gastos del vehículo

@@ -13,13 +13,25 @@ import uuid
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, ForeignKey, Integer, Numeric, String, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.common.models import AuditMixin, TenantMixin
 from app.core.database import Base
 
 CERO = Decimal("0")
+# La plata nueva (los viáticos) sale SIEMPRE con sus dos decimales: una suma vacía es
+# "0.00" en el JSON, nunca "0" ni "-0".
+CERO_PLATA = Decimal("0.00")
 
 # Ciclo de vida del viaje (columna estado del AuditMixin)
 ESTADO_VIAJE_EN_CURSO = "en_curso"
@@ -69,6 +81,18 @@ PAGADORES = (PAGADOR_CAJA, PAGADOR_CONDUCTOR, PAGADOR_QUESERA, PAGADOR_PROVEEDOR
 # Los que necesitan un nombre para saber a quién se le debe (el chofer, el proveedor):
 # no tienen directorio, así que se agrupan por el nombre escrito.
 PAGADORES_CON_NOMBRE = (PAGADOR_CONDUCTOR, PAGADOR_PROVEEDOR)
+# El gasto que se pagó con los VIÁTICOS que la caja le entregó al conductor del viaje
+# (ver `ViajeViatico`). NO está en `PAGADORES`: nadie lo escoge en el formulario de un
+# gasto, un mantenimiento o un documento; solo lo pone «Viáticos del viaje». Cabe en los
+# 10 caracteres de la columna, así que `vehiculo_gastos` no cambia de forma. No sale de la
+# caja ese día (ya salió con la entrega) y no le deja deuda a nadie por sí solo.
+PAGADOR_VIATICOS = "viaticos"
+CATEGORIA_VIATICOS = "viaticos"  # la misma de `CATEGORIAS_GASTO`
+
+# La plata de viáticos entre la caja y el conductor de un viaje (`ViajeViatico.tipo`)
+TIPO_VIATICO_ENTREGA = "entrega"  # la caja le entrega plata al conductor
+TIPO_VIATICO_DEVOLUCION = "devolucion"  # el conductor devuelve lo que no gastó
+TIPOS_VIATICO = (TIPO_VIATICO_ENTREGA, TIPO_VIATICO_DEVOLUCION)
 
 # Movimientos de la cuenta de la turbo (plata que entra o sale de su caja sin ser
 # un flete ni un gasto): ver `MovimientoTurbo`.
@@ -110,6 +134,13 @@ CONTRAPARTES_CON_NOMBRE = (CONTRAPARTE_CONDUCTOR, CONTRAPARTE_PROVEEDOR)
 # La de un ajuste para cuadrar con el banco: no es de nadie. NO está en `CONTRAPARTES`
 # (nadie la escoge al registrar un movimiento) y ninguna deuda se arma con ella.
 CONTRAPARTE_NINGUNA = "ninguna"
+# SOLO DE LECTURA: la fila de «Lo que debe la turbo» con lo que el conductor de UN viaje
+# puso de su bolsillo en viáticos (gastó más de lo que se le entregó). Es una fila por
+# VIAJE, no por nombre: no se mezcla con lo que se le debe al chofer por otras cosas, y
+# se paga entregándole esa plata en «Viáticos del viaje» (una entrega más), nunca con un
+# pago suelto. NO está en `CONTRAPARTES` ni en el Literal de los movimientos: nadie la
+# escoge, y ningún movimiento la toca.
+CONTRAPARTE_VIATICOS = "viaticos"
 # A quién le debe la turbo un egreso que NO pagó la caja, según quién lo puso
 CONTRAPARTE_DEL_PAGADOR = {
     PAGADOR_CONDUCTOR: CONTRAPARTE_CONDUCTOR,
@@ -195,6 +226,11 @@ class Viaje(TenantMixin, AuditMixin, Base):
     gastos: Mapped[list["VehiculoGasto"]] = relationship(
         back_populates="viaje", lazy="selectin", order_by="VehiculoGasto.fecha",
     )
+    # Entregas y devoluciones de viáticos. selectin, como `gastos`: el listado de viajes
+    # calcula los viáticos de cada fila sin una consulta por viaje.
+    viaticos: Mapped[list["ViajeViatico"]] = relationship(
+        back_populates="viaje", lazy="selectin", order_by="ViajeViatico.fecha",
+    )
 
     # ------------------------------------------------- totales SIEMPRE calculados
     # No se desnormalizan a propósito: solo valor_total/abonado del servicio se
@@ -253,10 +289,10 @@ class Viaje(TenantMixin, AuditMixin, Base):
     # ------------------------------------------- la plata del viaje (caja vs. utilidad)
     # La utilidad dice si el viaje fue buen negocio; esto dice qué pasó con el
     # EFECTIVO: cuánto se cobró de verdad y de quién salió cada gasto (o a quién se le
-    # quedó debiendo). Los cinco pedazos suman el total de gastos del viaje:
+    # quedó debiendo). Los SEIS pedazos suman el total de gastos del viaje:
     #   total_gastos_viaje = pago_conductor + gastos_pagados_caja
     #                        + puesto_por_conductor + puesto_por_quesera
-    #                        + puesto_por_proveedor
+    #                        + puesto_por_proveedor + viaticos_gastados
     @property
     def total_cobrado(self) -> Decimal:
         """Plata que ya entró por los fletes de terceros (el queso propio no
@@ -292,10 +328,73 @@ class Viaje(TenantMixin, AuditMixin, Base):
     @property
     def caja_del_viaje(self) -> Decimal:
         """Lo que el viaje le dejó (o le quitó) a la caja: lo cobrado menos lo que
-        salió de la caja (gastos pagados con ella y el pago del conductor). Lo que
+        salió de la caja (gastos pagados con ella, el pago del conductor y los viáticos
+        que se le entregaron) más lo que el conductor devolvió de esos viáticos. Lo que
         puso otro o quedó fiado no sale de aquí. Puede ser negativo aunque la utilidad
-        sea buena: es el cobro que falta."""
-        return self.total_cobrado - self.gastos_pagados_caja - (self.pago_conductor or CERO)
+        sea buena: es el cobro que falta.
+            caja_del_viaje = total_cobrado - gastos_pagados_caja - pago_conductor
+                             - viaticos_entregados + viaticos_devueltos"""
+        return (
+            self.total_cobrado - self.gastos_pagados_caja - (self.pago_conductor or CERO)
+            - self.viaticos_entregados + self.viaticos_devueltos
+        )
+
+    # ------------------------------------------------------ los viáticos del viaje
+    # La caja le ENTREGA plata al conductor (sale de la caja ese día), él anota en qué la
+    # gastó (gastos del viaje con pagado_por='viaticos') y DEVUELVE lo que sobró (vuelve a
+    # entrar). Nada se guarda: todo sale de sumar lo vivo.
+    #   viaticos_saldo = entregados - gastados - devueltos
+    #                  = viaticos_por_devolver - viaticos_puesto_de_mas
+    @property
+    def viaticos_vigentes(self) -> list["ViajeViatico"]:
+        return [m for m in self.viaticos if m.deleted_at is None]
+
+    def _viaticos_de(self, tipo: str) -> Decimal:
+        return sum((m.valor for m in self.viaticos_vigentes if m.tipo == tipo), CERO_PLATA)
+
+    @property
+    def viaticos_entregados(self) -> Decimal:
+        """Lo que la caja le ha entregado al conductor para los viáticos de este viaje."""
+        return self._viaticos_de(TIPO_VIATICO_ENTREGA)
+
+    @property
+    def viaticos_devueltos(self) -> Decimal:
+        """Lo que el conductor devolvió a la caja de esos viáticos."""
+        return self._viaticos_de(TIPO_VIATICO_DEVOLUCION)
+
+    @property
+    def viaticos_gastados(self) -> Decimal:
+        """Gastos del viaje pagados con los viáticos (en qué se gastaron)."""
+        return sum(
+            (g.valor for g in self.gastos_vigentes if g.pagado_por == PAGADOR_VIATICOS),
+            CERO_PLATA,
+        )
+
+    @property
+    def viaticos_saldo(self) -> Decimal:
+        """> 0: el conductor tiene esa plata sin gastar (es de la turbo). < 0: puso de
+        su bolsillo. 0: cuadrado."""
+        return self.viaticos_entregados - self.viaticos_gastados - self.viaticos_devueltos
+
+    @property
+    def viaticos_por_devolver(self) -> Decimal:
+        # Ni max() ni -saldo cuando es cero: Decimal("-0.00") sale "-0.00" en el JSON
+        saldo = self.viaticos_saldo
+        return saldo if saldo > CERO else CERO_PLATA
+
+    @property
+    def viaticos_puesto_de_mas(self) -> Decimal:
+        """Lo que el conductor puso de su bolsillo porque gastó más de lo que se le
+        entregó (más lo que devolvió): la turbo se lo debe hasta que se le entregue."""
+        saldo = self.viaticos_saldo
+        return -saldo if saldo < CERO else CERO_PLATA
+
+    @property
+    def tiene_viaticos(self) -> bool:
+        """Tiene entregas, devoluciones o gastos de viáticos vivos."""
+        return bool(self.viaticos_vigentes) or any(
+            g.pagado_por == PAGADOR_VIATICOS for g in self.gastos_vigentes
+        )
 
     # Para las listas: la placa y el alias sin otra vuelta a la base (lazy joined)
     @property
@@ -413,6 +512,31 @@ class VehiculoGasto(TenantMixin, AuditMixin, PagadoPorMixin, Base):
     adjunto_url: Mapped[str | None] = mapped_column(String(300))
 
     viaje: Mapped[Viaje | None] = relationship(back_populates="gastos")
+
+
+class ViajeViatico(TenantMixin, AuditMixin, Base):
+    """Plata de viáticos entre la caja de la turbo y el conductor de UN viaje: lo que se
+    le ENTREGA (sale de la caja ese día) y lo que DEVUELVE (vuelve a entrar). En qué se
+    gastó cada peso son filas de `vehiculo_gastos` con pagado_por='viaticos'. Lo que el
+    conductor puso de más NO se guarda: se calcula (ver `lo_que_puso_de_mas`).
+
+    No se edita: se borra y se vuelve a registrar (como un abono). Borrado lógico. Sin
+    vehiculo_id propio: es el del viaje, y a un viaje con viáticos no se le cambia el
+    vehículo. Las listas se ordenan por (fecha, created_at, id)."""
+
+    __tablename__ = "viaje_viaticos"
+    __table_args__ = (
+        CheckConstraint("valor > 0", name="ck_viaje_viaticos_valor_positivo"),
+        CheckConstraint("tipo IN ('entrega', 'devolucion')", name="ck_viaje_viaticos_tipo"),
+    )
+
+    viaje_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("viajes.id"), index=True)
+    tipo: Mapped[str] = mapped_column(String(12), nullable=False)
+    fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
+
+    viaje: Mapped[Viaje] = relationship(back_populates="viaticos")
 
 
 class VehiculoMantenimiento(TenantMixin, AuditMixin, PagadoPorMixin, Base):

@@ -181,17 +181,21 @@ def la_regla_de_oro(c: dict) -> None:
     """Todo desglose del flujo suma EXACTO su total, y la caja final es la inicial más lo
     que entró menos lo que salió, al centavo."""
     e, s = c["entradas"], c["salidas"]
-    assert D(e["total"]) == suma(e["cobros_fletes"], e["prestamos"], e["aportes"], e["ajustes"])
+    assert D(e["total"]) == suma(
+        e["cobros_fletes"], e["prestamos"], e["aportes"], e["ajustes"],
+        e.get("viaticos_devueltos", "0"),
+    )
     assert D(s["total"]) == suma(
         s["gastos"], s["pago_conductores"], s["mantenimientos"], s["documentos"],
-        s["pagos_deudas"], s["retiros"], s["ajustes"],
+        s["pagos_deudas"], s["retiros"], s["ajustes"], s.get("viaticos_entregados", "0"),
     )
     assert D(c["variacion"]) == D(e["total"]) - D(s["total"])
     assert D(c["caja_final"]) == D(c["caja_inicial"]) + D(e["total"]) - D(s["total"])
     assert D(c["caja_final"]) == D(c["estado"]["caja"])
     estado_ = c["estado"]
     assert D(estado_["posicion_neta"]) == (
-        D(estado_["caja"]) + D(estado_["por_cobrar"]) - D(estado_["total_deuda"])
+        D(estado_["caja"]) + D(estado_["por_cobrar"])
+        + D(estado_.get("viaticos_en_poder", "0")) - D(estado_["total_deuda"])
     )
     serie = c["serie"]
     assert sum((D(p["entradas"]) for p in serie), D("0")) == D(e["total"])
@@ -848,8 +852,14 @@ def test_lo_de_antes_sigue_dando_lo_mismo_con_los_ajustes_en_cero(client, base_d
     h = auth_headers(client, "admin.a")
     escenario_de_julio(client, h)
     c = flujo(client, h, "desde=2026-07-01&hasta=2026-07-31")
-    assert set(c["entradas"]) == {"cobros_fletes", "prestamos", "aportes", "ajustes", "total"}
+    assert set(c["entradas"]) == {
+        "cobros_fletes", "prestamos", "aportes", "ajustes", "viaticos_devueltos", "total",
+    }
     assert c["entradas"]["ajustes"] == "0.00" and c["salidas"]["ajustes"] == "0.00"
+    # Los renglones de los viáticos del viaje (que llegaron después) también en $0,00
+    assert c["entradas"]["viaticos_devueltos"] == "0.00"
+    assert c["salidas"]["viaticos_entregados"] == "0.00"
+    assert c["estado"]["viaticos_en_poder"] == "0.00"
     assert D(c["entradas"]["total"]) == D("640000")
     assert D(c["salidas"]["total"]) == D("530000")
     assert D(c["caja_final"]) == D("110000")

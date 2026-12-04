@@ -60,6 +60,7 @@ from app.modules.transporte.models import (  # noqa: F401
     Viaje,
     ViajeServicio,
     ViajeServicioLinea,
+    ViajeViatico,
 )
 from app.modules.usuarios.models import (  # noqa: F401
     LoginAudit,

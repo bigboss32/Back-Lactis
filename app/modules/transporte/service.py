@@ -27,6 +27,7 @@ from app.modules.transporte.caja_repository import (
     CajaRepository,
 )
 from app.modules.transporte.caja_service import (
+    bloquear_cuenta,
     normalizar_nombre,
     sin_dejar_deudas_en_negativo,
 )
@@ -49,6 +50,7 @@ from app.modules.transporte.models import (
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
     PAGADOR_PROVEEDOR,
+    PAGADOR_VIATICOS,
     PAGADORES_CON_NOMBRE,
     TIPOS_AJUSTE,
     UNIDAD_KG,
@@ -110,6 +112,58 @@ MENSAJE_FALTA_PROVEEDOR = (
     "se le debe"
 )
 MENSAJE_ABONO_FUTURO = "La fecha del abono no puede ser futura"
+# Los gastos pagados con los viáticos del conductor solo se tocan en «Viáticos del viaje»:
+# allá están sus reglas (las fechas, lo que el conductor puso de más, el viaje finalizado)
+MENSAJE_GASTO_DE_VIATICOS = (
+    "Este gasto es de los viáticos del conductor: se corrige en «Viáticos del viaje»"
+)
+# Un viaje con viáticos (plata que de verdad se le entregó al conductor)
+MENSAJE_VEHICULO_CON_VIATICOS = (
+    "No se puede cambiar el vehículo de un viaje con viáticos anotados"
+)
+MENSAJE_QUITAR_CONDUCTOR_CON_VIATICOS = (
+    "No se puede quitar el conductor: este viaje tiene viáticos anotados a su nombre"
+)
+MENSAJE_ELIMINAR_VIAJE_CON_VIATICOS = (
+    "Este viaje tiene viáticos anotados (entregas, gastos o devoluciones): es plata que de "
+    "verdad se movió. Elimínelos primero en «Viáticos del viaje»"
+)
+
+
+def mensaje_anular_con_gastos_de_viaticos(
+    gastado: Decimal, sin_devolver: Decimal | None = None
+) -> str:
+    """`sin_devolver` = entregado - devuelto: lo que el conductor tendría en la mano si esos
+    gastos se eliminan. Si es 0 (no se le entregó nada, o ya lo devolvió todo) no se le
+    pide registrar una devolución que no existe."""
+    devolucion = (
+        " y registre la devolución de la plata"
+        if sin_devolver is None or sin_devolver > CERO else ""
+    )
+    return (
+        f"No se puede anular: este viaje tiene {pesos(gastado)} en gastos de viáticos. Si el "
+        "viaje se hizo, aunque sea en parte, finalícelo en vez de anularlo. Si no se hizo, "
+        f"elimine esos gastos en «Viáticos del viaje»{devolucion}"
+    )
+
+
+def mensaje_eliminar_viaje_anulado_con_viaticos(conductor: str, entregado: Decimal) -> str:
+    """Un viaje ANULADO con viáticos no se puede eliminar, y sus viáticos ya no se tocan
+    (el viaje anulado es de solo lectura): mandarlo a «Viáticos del viaje» sería un
+    camino que el servidor siempre cierra."""
+    return (
+        f"Este viaje está anulado, pero a {conductor} se le entregaron {pesos(entregado)} de "
+        "viáticos y los devolvió: esa plata sí pasó por la caja en sus fechas. Por eso el "
+        "viaje no se puede eliminar: la caja dejaría de mostrarla"
+    )
+
+
+def mensaje_anular_con_viaticos_sin_devolver(conductor: str, por_devolver: Decimal) -> str:
+    return (
+        f"No se puede anular: según lo anotado, {conductor} todavía tiene "
+        f"{pesos(por_devolver)} de viáticos de este viaje. Registre primero la devolución "
+        "en «Viáticos del viaje»"
+    )
 # Cómo se nombra cada movimiento de la cuenta en el mensaje de no poder borrar el vehículo
 NOMBRES_DE_MOVIMIENTO = (
     (MOV_PRESTAMO, "préstamos"),
@@ -399,12 +453,29 @@ class ViajeService(BaseService[Viaje]):
         if viaje.estado == ESTADO_VIAJE_FINALIZADO:
             raise BusinessError("El viaje está finalizado: reábralo para corregirlo")
         data = payload.model_dump(exclude_unset=True) if not isinstance(payload, dict) else dict(payload)
-        if data.get("vehiculo_id") and data["vehiculo_id"] != viaje.vehiculo_id:
+        cambia_vehiculo = bool(data.get("vehiculo_id")) and data["vehiculo_id"] != viaje.vehiculo_id
+        if cambia_vehiculo:
             self._vehiculos().get_or_fail(data["vehiculo_id"])
+        if cambia_vehiculo or "conductor_nombre" in data:
+            # Los viáticos se miran con la cuenta tomada y el viaje releído: una entrega que
+            # llega a la vez no se muda con el viaje a la caja de otro vehículo (ni queda a
+            # nombre de nadie)
+            bloquear_cuenta(self.db, self.ctx, [viaje.vehiculo_id, data.get("vehiculo_id")])
+            viaje = self._releer(entity_id)
+        if cambia_vehiculo:
             if viaje.gastos_vigentes:
                 raise BusinessError(
                     "No se puede cambiar el vehículo de un viaje con gastos registrados"
                 )
+            if viaje.viaticos_vigentes:
+                raise BusinessError(MENSAJE_VEHICULO_CON_VIATICOS)
+        if (
+            "conductor_nombre" in data
+            and not normalizar_nombre(data["conductor_nombre"])
+            and viaje.tiene_viaticos
+        ):
+            # Cambiarlo por otro sí se puede: lo de los viáticos pasa a su nombre
+            raise BusinessError(MENSAJE_QUITAR_CONDUCTOR_CON_VIATICOS)
         self._validar_coherencia(
             data.get("fecha_salida") or viaje.fecha_salida,
             data["fecha_regreso"] if "fecha_regreso" in data else viaje.fecha_regreso,
@@ -415,6 +486,19 @@ class ViajeService(BaseService[Viaje]):
         viaje = super().actualizar(entity_id, data)
         if viaje.fecha_salida != salida_anterior:
             self._mover_pagos_de_contado(viaje, salida_anterior)
+        return viaje
+
+    def _releer(self, viaje_id: uuid.UUID) -> Viaje:
+        """El viaje como quedó en la base DESPUÉS de esperar la cuenta (`bloquear_cuenta`):
+        `populate_existing` hace que lo que ya estaba en memoria (también sus gastos y sus
+        viáticos) se vuelva a leer. Si lo borraron mientras tanto, no existe."""
+        viaje = self.db.scalars(
+            self.repo.base_query()
+            .where(Viaje.id == viaje_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if viaje is None:
+            raise NotFoundError("Viaje no encontrado")
         return viaje
 
     @staticmethod
@@ -442,6 +526,17 @@ class ViajeService(BaseService[Viaje]):
         return sum((Decimal(s.abonado) for s in viaje.servicios_vigentes), CERO)
 
     def validar_eliminar(self, obj: Viaje) -> None:
+        if obj.tiene_viaticos:
+            # Ni con la confirmación de los abonos: las entregas y devoluciones fueron
+            # plata de la caja, y borrar el viaje las sacaría de la cuenta
+            if obj.estado == ESTADO_VIAJE_ANULADO:
+                raise BusinessError(
+                    mensaje_eliminar_viaje_anulado_con_viaticos(
+                        normalizar_nombre(obj.conductor_nombre) or "el conductor",
+                        obj.viaticos_entregados,
+                    )
+                )
+            raise BusinessError(MENSAJE_ELIMINAR_VIAJE_CON_VIATICOS)
         if not self._eliminar_con_abonos and self._cobrado_de(obj) > CERO:
             raise BusinessError(
                 f"Este viaje tiene {pesos(self._cobrado_de(obj))} cobrados en abonos: es plata "
@@ -457,6 +552,11 @@ class ViajeService(BaseService[Viaje]):
         # Lo cobrado se lee con los fletes tomados: un abono que llega a la vez no se cuela
         # entre esta lectura y el borrado (ver `_bloquear_fletes`).
         _bloquear_fletes(self.db, self.ctx.empresa_id, ViajeServicio.viaje_id == viaje.id)
+        # Y los viáticos con la cuenta tomada (fletes, luego cuenta: el mismo orden de
+        # `_cuidar_deudas`): una entrega que llega a la vez no se cuela entre la lectura y
+        # el borrado
+        bloquear_cuenta(self.db, self.ctx, [viaje.vehiculo_id])
+        viaje = self._releer(entity_id)
         cobrado = self._cobrado_de(viaje)
         self._eliminar_con_abonos = con_abonos
         try:
@@ -519,6 +619,26 @@ class ViajeService(BaseService[Viaje]):
         _bloquear_fletes(self.db, self.ctx.empresa_id, ViajeServicio.viaje_id == viaje.id)
         if any(Decimal(s.abonado) > CERO for s in viaje.servicios_vigentes):
             raise BusinessError("No se puede anular un viaje con abonos registrados")
+        # Los viáticos, con la cuenta tomada y el viaje releído (fletes, luego cuenta). Sus
+        # entregas y devoluciones SIGUEN en la caja después de anular: fueron plata de
+        # verdad. Por eso no se anula con gastos de viáticos (si el viaje se hizo, se
+        # finaliza) ni con plata que el conductor todavía tiene.
+        bloquear_cuenta(self.db, self.ctx, [viaje.vehiculo_id])
+        viaje = self._releer(viaje_id)
+        if viaje.viaticos_gastados > CERO:
+            raise BusinessError(
+                mensaje_anular_con_gastos_de_viaticos(
+                    viaje.viaticos_gastados,
+                    viaje.viaticos_entregados - viaje.viaticos_devueltos,
+                )
+            )
+        if viaje.viaticos_por_devolver > CERO:
+            raise BusinessError(
+                mensaje_anular_con_viaticos_sin_devolver(
+                    normalizar_nombre(viaje.conductor_nombre) or "el conductor",
+                    viaje.viaticos_por_devolver,
+                )
+            )
         antes = {"estado": viaje.estado}
         with self._cuidar_deudas(viaje):
             for servicio in viaje.servicios_vigentes:
@@ -1063,8 +1183,16 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
         _actualizar_odometro(vehiculo, gasto.odometro)
         return gasto
 
+    @staticmethod
+    def _no_de_viaticos(gasto: VehiculoGasto) -> None:
+        """Los endpoints de siempre (`/transporte/gastos/{id}`) no tocan un gasto pagado con
+        los viáticos: ese se corrige en «Viáticos del viaje», con sus reglas."""
+        if gasto.pagado_por == PAGADOR_VIATICOS:
+            raise BusinessError(MENSAJE_GASTO_DE_VIATICOS)
+
     def actualizar(self, entity_id: uuid.UUID, payload: Any) -> VehiculoGasto:
         actual = self.repo.get_or_fail(entity_id)
+        self._no_de_viaticos(actual)
         self._viaje_modificable(actual.viaje_id)
         data = payload.model_dump(exclude_unset=True) if not isinstance(payload, dict) else dict(payload)
         vehiculo = self._validar_relaciones(data, actual)
@@ -1084,8 +1212,36 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
 
     def eliminar(self, entity_id: uuid.UUID) -> None:
         gasto = self.repo.get_or_fail(entity_id)
+        self._no_de_viaticos(gasto)
         with _cuidar_deuda(self.db, self.ctx, gasto):
             super().eliminar(entity_id)
+
+    # ---------------------------------------------- los de «Viáticos del viaje»
+    # Solo los llama `ViaticosService`, que ya tomó la cuenta, releyó el viaje y validó
+    # sus reglas (fecha, concepto, viaje no anulado). Van por `BaseService` para que la
+    # auditoría sea la de cualquier gasto, sin `_resolver_pagador` (el pagador 'viaticos'
+    # no se escoge) ni la regla del viaje finalizado de los gastos normales.
+    def crear_de_viaticos(self, data: dict[str, Any]) -> VehiculoGasto:
+        return super().crear(data)
+
+    def actualizar_de_viaticos(self, gasto: VehiculoGasto, data: dict[str, Any]) -> VehiculoGasto:
+        return super().actualizar(gasto.id, data)
+
+    def eliminar_de_viaticos(self, gasto: VehiculoGasto) -> None:
+        # Como `BaseService.eliminar`, sin `validar_eliminar` (que exige el viaje en curso)
+        antes = serialize_entity(gasto)
+        self.repo.soft_delete(gasto, deleted_by=self.ctx.user_id)
+        self._audit("eliminar", gasto.id, antes, serialize_entity(gasto))
+
+    def guardar_foto(self, gasto: VehiculoGasto, file: UploadFile) -> VehiculoGasto:
+        """Guarda el soporte (factura, recibo) del gasto y lo deja en la auditoría."""
+        gasto.adjunto_url = save_upload(
+            file, empresa_id=self.ctx.empresa_id, subdir="transporte"
+        )
+        gasto.updated_by = self.ctx.user_id
+        self.db.flush()
+        self._audit("editar", gasto.id, None, {"adjunto_url": gasto.adjunto_url})
+        return gasto
 
     def listar_de_viaje(self, viaje_id: uuid.UUID) -> list[VehiculoGasto]:
         viaje = ViajeRepository(self.db, self.ctx.empresa_id).get_or_fail(viaje_id)
@@ -1112,13 +1268,8 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
 
     def adjuntar_archivo(self, entity_id: uuid.UUID, file: UploadFile) -> VehiculoGasto:
         gasto = self.repo.get_or_fail(entity_id)
-        gasto.adjunto_url = save_upload(
-            file, empresa_id=self.ctx.empresa_id, subdir="transporte"
-        )
-        gasto.updated_by = self.ctx.user_id
-        self.db.flush()
-        self._audit("editar", gasto.id, None, {"adjunto_url": gasto.adjunto_url})
-        return gasto
+        self._no_de_viaticos(gasto)
+        return self.guardar_foto(gasto, file)
 
 
 class VehiculoMantenimientoService(BaseService[VehiculoMantenimiento]):

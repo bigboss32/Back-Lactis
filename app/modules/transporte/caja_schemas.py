@@ -4,10 +4,13 @@ Toda cifra de aquí sale de UNA sola lista de hechos (ver `caja_service.py`), as
 que los desgloses suman EXACTO la cifra grande:
 
     caja_final   = caja_inicial + entradas.total - salidas.total
-                   (los ajustes para cuadrar con el banco van dentro de los dos totales)
+                   (los ajustes para cuadrar con el banco y los viáticos entregados y
+                   devueltos van dentro de los dos totales)
     saldo(deuda) = prestado + gastos_pagados - pagado
-    posicion_neta = caja + por_cobrar - total_deuda
-    egresos_por_pagador.total = gastos + conductores + mantenimientos + documentos
+    posicion_neta = caja + por_cobrar + viaticos_en_poder - total_deuda
+    viaticos_en_poder = Σ viaticos_por_viaje[].por_devolver
+    egresos_por_pagador.total = caja + conductor + quesera + proveedor + viaticos
+                              = gastos + conductores + mantenimientos + documentos
                                 del resumen de rentabilidad (mismo período)
 """
 import uuid
@@ -97,23 +100,44 @@ class CuadreCajaRead(BaseSchema):
 # ---------------------------------------------------------------------- deudas
 class DeudaTurbo(BaseSchema):
     """Lo que la turbo le debe a UNA contraparte: la quesera, el administrador, un chofer
-    por su nombre, o un proveedor por su nombre (lo que se le quedó debiendo: lo fiado).
-    `saldo` negativo = la turbo le pagó de más (queda a favor de ella)."""
+    por su nombre, un proveedor por su nombre (lo que se le quedó debiendo: lo fiado), o
+    el conductor de UN viaje por lo que puso de su bolsillo en los viáticos
+    (`contraparte='viaticos'`, una fila por viaje: se le paga con una entrega en
+    «Viáticos del viaje», nunca con un pago suelto). `saldo` negativo = la turbo le pagó
+    de más (queda a favor de ella); la de viáticos nunca es negativa."""
 
-    contraparte: str  # 'quesera' | 'conductor' | 'admin' | 'proveedor'
-    nombre: str | None  # del chofer o del proveedor; null para la quesera y el administrador
+    contraparte: str  # 'quesera' | 'conductor' | 'admin' | 'proveedor' | 'viaticos'
+    # Del chofer o del proveedor (en la de viáticos, el conductor del viaje); null para la
+    # quesera y el administrador
+    nombre: str | None
     prestado: Decimal  # préstamos recibidos de esa contraparte (un proveedor: siempre 0)
     # Egresos que esa contraparte puso de su bolsillo; de un proveedor, los que le
-    # quedaron debiendo (fiados)
+    # quedaron debiendo (fiados); en la de viáticos, lo que el conductor puso de más
     gastos_pagados: Decimal
-    pagado: Decimal  # lo que la turbo ya le devolvió (o le pagó de lo fiado)
+    # Lo que la turbo ya le devolvió (o le pagó de lo fiado); en la de viáticos, lo que
+    # una entrega posterior le cubrió
+    pagado: Decimal
     saldo: Decimal  # prestado + gastos_pagados - pagado
+    # Solo en la de viáticos: de qué viaje es
+    viaje_id: uuid.UUID | None = None
+    viaje_numero: int | None = None
+
+
+class ViaticosEnPoder(BaseSchema):
+    """Plata de viáticos que el conductor de un viaje tiene sin gastar al corte, según lo
+    anotado (entregado - gastado - devuelto, si es mayor que 0). Sigue siendo de la turbo."""
+
+    viaje_id: uuid.UUID
+    viaje_numero: int | None
+    conductor: str | None
+    por_devolver: Decimal
 
 
 class EstadoCajaTurbo(BaseSchema):
-    """Cómo está la turbo AL CORTE (`hasta`): efectivo, deudas y cartera. Sin
-    `hasta` (null) cuenta TODO lo registrado, sin importar la fecha: es la misma
-    pregunta que se hace el servidor al validar un pago ("¿cuánto debe en total?")."""
+    """Cómo está la turbo AL CORTE (`hasta`): efectivo, deudas, cartera y la plata de
+    viáticos que tienen los conductores sin gastar. Sin `hasta` (null) cuenta TODO lo
+    registrado, sin importar la fecha: es la misma pregunta que se hace el servidor al
+    validar un pago ("¿cuánto debe en total?")."""
 
     hasta: date | None
     vehiculo_id: uuid.UUID | None
@@ -121,7 +145,12 @@ class EstadoCajaTurbo(BaseSchema):
     deudas: list[DeudaTurbo] = []
     total_deuda: Decimal  # suma de los saldos de `deudas`
     por_cobrar: Decimal  # cartera de fletes al corte
-    posicion_neta: Decimal  # caja + por_cobrar - total_deuda
+    # Viáticos entregados que los conductores todavía tienen sin gastar (según lo anotado):
+    # salieron de la caja pero siguen siendo de la turbo
+    viaticos_en_poder: Decimal
+    # Quién la tiene y de qué viaje, por número de viaje (Σ por_devolver = viaticos_en_poder)
+    viaticos_por_viaje: list[ViaticosEnPoder] = []
+    posicion_neta: Decimal  # caja + por_cobrar + viaticos_en_poder - total_deuda
 
 
 # ------------------------------------------------------------ flujo del período
@@ -131,13 +160,17 @@ class EntradasCaja(BaseSchema):
     aportes: Decimal
     # Ajustes para cuadrar con el banco porque allá había MÁS de lo que decía Lactis
     ajustes: Decimal
-    total: Decimal  # cobros_fletes + prestamos + aportes + ajustes
+    # Lo que los conductores devolvieron de los viáticos que se les entregaron
+    viaticos_devueltos: Decimal
+    total: Decimal  # cobros_fletes + prestamos + aportes + ajustes + viaticos_devueltos
 
 
 class SalidasCaja(BaseSchema):
     """Lo que SALIÓ de la caja. Los cuatro primeros son los egresos del vehículo
     que pagó la caja; pagos y retiros mueven plata entre la turbo y quien le prestó o
-    la quesera; los ajustes cuadran la caja con el banco (no son un gasto)."""
+    la quesera; los ajustes cuadran la caja con el banco (no son un gasto); los viáticos
+    entregados salen el día que se le entregan al conductor (lo que él gaste con ellos ya
+    no vuelve a salir)."""
 
     gastos: Decimal
     pago_conductores: Decimal
@@ -149,19 +182,26 @@ class SalidasCaja(BaseSchema):
     retiros: Decimal
     # Ajustes para cuadrar con el banco porque allá había MENOS de lo que decía Lactis
     ajustes: Decimal
+    # Plata entregada a los conductores para viáticos (también lo que se les pagó por lo
+    # que pusieron de más: es una entrega)
+    viaticos_entregados: Decimal
     total: Decimal  # la suma de todo lo de arriba
 
 
 class EgresosPorPagador(BaseSchema):
     """Todos los egresos del vehículo del período según quién puso la plata (o a quién
-    se le quedó debiendo: `proveedor`, lo fiado). Suma lo mismo que gastos + conductores
-    + mantenimientos + documentos del resumen:
-        total = caja + conductor + quesera + proveedor"""
+    se le quedó debiendo: `proveedor`, lo fiado; o si se pagó con los viáticos del
+    conductor: `viaticos`). Suma lo mismo que gastos + conductores + mantenimientos +
+    documentos del resumen:
+        total = caja + conductor + quesera + proveedor + viaticos"""
 
     caja: Decimal
     conductor: Decimal
     quesera: Decimal
     proveedor: Decimal  # lo que quedó fiado: no lo ha pagado nadie todavía
+    # Gastos pagados con los viáticos (esa plata salió de la caja al entregarla; si el
+    # conductor puso de más, eso está en lo que debe la turbo)
+    viaticos: Decimal
     total: Decimal
 
 
