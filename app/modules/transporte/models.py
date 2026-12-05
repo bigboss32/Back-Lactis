@@ -164,6 +164,12 @@ CATEGORIAS_GASTO = (
 
 TIPOS_DOCUMENTO = ("soat", "tecnomecanica", "seguro", "impuesto", "otro")
 
+# De dónde salió un gasto del vehículo: anotado a mano en Lactis o por el bot de
+# Telegram con lo que mandó el conductor. Todo lo de antes del bot es 'lactis'.
+ORIGEN_GASTO_LACTIS = "lactis"
+ORIGEN_GASTO_TELEGRAM = "telegram"
+ORIGENES_GASTO = (ORIGEN_GASTO_LACTIS, ORIGEN_GASTO_TELEGRAM)
+
 MANTENIMIENTO_PREVENTIVO = "preventivo"
 MANTENIMIENTO_CORRECTIVO = "correctivo"
 
@@ -498,9 +504,17 @@ class AbonoFlete(AuditMixin, Base):
 
 
 class VehiculoGasto(TenantMixin, AuditMixin, PagadoPorMixin, Base):
-    """Gasto del vehículo: de un viaje (viaje_id) o general (viaje_id nulo)."""
+    """Gasto del vehículo: de un viaje (viaje_id) o general (viaje_id nulo).
+
+    Los campos de origen (`origen`, `telegram_mensaje_id`, `reportado_por`,
+    `mensaje_original`, `categoria_leida`) son copias inmutables del momento en que el
+    bot lo anotó: así la pantalla dice quién lo mandó y con qué palabras sin consultar
+    otra tabla, y la auditoría «crear» ya los trae."""
 
     __tablename__ = "vehiculo_gastos"
+    __table_args__ = (
+        CheckConstraint("origen IN ('lactis','telegram')", name="ck_vehiculo_gastos_origen"),
+    )
 
     vehiculo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vehiculos.id"), index=True)
     viaje_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("viajes.id"), index=True)
@@ -510,6 +524,21 @@ class VehiculoGasto(TenantMixin, AuditMixin, PagadoPorMixin, Base):
     valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     odometro: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     adjunto_url: Mapped[str | None] = mapped_column(String(300))
+    # 'lactis' por defecto: los gastos de antes del bot quedan así por el server_default
+    origen: Mapped[str] = mapped_column(
+        String(10), default=ORIGEN_GASTO_LACTIS, server_default=ORIGEN_GASTO_LACTIS,
+        nullable=False,
+    )
+    # El mensaje que lo trajo. Todos los gastos de un mismo mensaje se deshacen juntos.
+    telegram_mensaje_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("telegram_mensajes.id"), index=True
+    )
+    reportado_por: Mapped[str | None] = mapped_column(String(150))  # el conductor del vínculo
+    mensaje_original: Mapped[str | None] = mapped_column(String(1000))  # lo que mandó
+    # Lo que leyó la IA (comida, combustible, peaje…; ver telegram.models.CATEGORIAS_LEIDAS).
+    # Todo gasto del bot va por viáticos con categoria='viaticos': esta columna es la que
+    # conserva en qué se fue la plata para los análisis. Solo la llena el bot.
+    categoria_leida: Mapped[str | None] = mapped_column(String(30))
 
     viaje: Mapped[Viaje | None] = relationship(back_populates="gastos")
 

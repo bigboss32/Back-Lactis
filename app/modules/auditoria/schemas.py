@@ -17,6 +17,9 @@ class AuditoriaRead(BaseSchema):
     entidad_id: uuid.UUID | None
     antes: dict[str, Any] | None
     despues: dict[str, Any] | None
+    # Quién lo hizo, legible (A16): el nombre del usuario o, si lo hizo un conductor
+    # desde Telegram (usuario_id es el id de su vínculo), «Pedro Pérez (Telegram)».
+    usuario_nombre: str | None = None
 
 
 class LoginAuditRead(BaseSchema):

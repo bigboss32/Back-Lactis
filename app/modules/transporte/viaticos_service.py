@@ -79,6 +79,11 @@ MENSAJE_FOTO_YA_SUBIDA = (
     "Este gasto ya tiene foto: para cambiarla se necesita permiso para editar"
 )
 
+# Lo único que el bot de Telegram puede agregar al gasto que anota (A16).
+CAMPOS_DE_ORIGEN = frozenset(
+    {"origen", "telegram_mensaje_id", "reportado_por", "mensaje_original", "categoria_leida"}
+)
+
 
 def _el_dia(fecha: date) -> str:
     return fecha.strftime("%d/%m/%Y")
@@ -349,7 +354,18 @@ class ViaticosService:
         self.db.expire(viaje, ["viaticos"])
 
     # ------------------------------------------------------------------ gastos
-    def anotar_gasto(self, viaje_id: uuid.UUID, payload: ViaticoGastoCreate) -> VehiculoGasto:
+    def anotar_gasto(
+        self,
+        viaje_id: uuid.UUID,
+        payload: ViaticoGastoCreate,
+        *,
+        origen: dict[str, Any] | None = None,
+    ) -> VehiculoGasto:
+        """`origen` lo pasa el bot de Telegram (enmiendas A1 y A16): origen,
+        telegram_mensaje_id, reportado_por, mensaje_original y categoria_leida. Va en el
+        MISMO dict de creación para que la auditoría «crear» ya diga quién lo mandó y con
+        qué palabras. Solo se aceptan esas cinco llaves: el bot no puede cambiar el
+        pagador, la categoría ni el viaje."""
         viaje = self._tomar_viaje(viaje_id)
         self._exigir_no_anulado(viaje)
         self._exigir_conductor(viaje)
@@ -357,6 +373,7 @@ class ViaticosService:
         concepto = normalizar_nombre(payload.concepto)
         if not concepto:
             raise BusinessError(MENSAJE_FALTA_EN_QUE)
+        extra = {k: v for k, v in (origen or {}).items() if k in CAMPOS_DE_ORIGEN}
         gasto = self.gastos.crear_de_viaticos({
             "vehiculo_id": viaje.vehiculo_id,
             "viaje_id": viaje.id,
@@ -367,6 +384,7 @@ class ViaticosService:
             "pagado_por": PAGADOR_VIATICOS,
             "pagado_por_nombre": None,
             "odometro": None,
+            **extra,
         })
         self.db.expire(viaje, ["gastos"])
         return gasto

@@ -11,6 +11,10 @@ TIPO_SIN_LIQUIDAR = "proveedores_sin_liquidar"
 TIPO_PAGOS_PENDIENTES = "pagos_pendientes"
 TIPO_USUARIO_BLOQUEADO = "usuario_bloqueado"
 TIPO_SUSCRIPCION_POR_VENCER = "suscripcion_por_vencer"
+# Respaldo en la campanita de lo que el bot de Telegram necesita que el dueño haga
+# (reenvíos, preguntas vencidas, fin de viaje, cambio de Telegram): por si el aviso por
+# Telegram no le llegó. Una por usuario, nunca para toda la empresa.
+TIPO_TELEGRAM_GASTO = "telegram_gasto"
 
 
 class Notificacion(TenantMixin, AuditMixin, Base):

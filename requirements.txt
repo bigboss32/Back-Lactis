@@ -68,4 +68,15 @@ Pillow==12.3.0
 # vida solo recibe JPEG no carga nada de esto. Si algún día faltara, esas fotos
 # vuelven a rechazarse pero con el mensaje que dice qué hacer, no con un error seco.
 pillow-heif==1.6.0
+# SDK oficial de Claude para el bot de Telegram (lee los gastos que mandan los
+# conductores). Usa httpx2, que convive con el httpx 0.28.1 de arriba: son paquetes
+# distintos. Versión fija porque el bot llama a client.beta.messages.create con
+# `betas`, `fallbacks` y `output_config`, y se verificó que esta versión los acepta
+# como parámetros con nombre (inspect.signature) antes de escribir la llamada.
+# Sin ANTHROPIC_API_KEY la app arranca igual: lo único que no funciona es leer gastos.
+anthropic==2.17.0
+# segno: dibuja en el back el QR del enlace de vinculación (SVG), para que el dueño lo
+# muestre en el PC y el conductor lo escanee con el celular. Python puro, sin
+# dependencias: no agrega nada a la imagen de Docker.
+segno==1.6.6
 pytest==8.3.5

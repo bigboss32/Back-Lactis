@@ -361,6 +361,13 @@ class VehiculoGastoRead(TenantRead):
     adjunto_url: str | None
     pagado_por: str
     pagado_por_nombre: str | None
+    # De dónde salió: 'lactis' (a mano) o 'telegram' (lo anotó el bot con lo que mandó el
+    # conductor). Con defaults para que un objeto armado a mano sin estos campos se lea igual.
+    origen: str = "lactis"
+    telegram_mensaje_id: uuid.UUID | None = None
+    reportado_por: str | None = None  # el conductor que lo mandó por Telegram
+    mensaje_original: str | None = None  # lo que mandó, tal cual («(nota de voz) …»)
+    categoria_leida: str | None = None  # lo que leyó la IA: comida, combustible, peaje…
 
 
 class ViajeDetalleRead(ViajeRead):

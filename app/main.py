@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -34,6 +36,9 @@ from app.modules.reventa.router import router as reventa_router
 from app.modules.rutas.router import router as rutas_router
 from app.modules.sucursales.router import router as sucursales_router
 from app.modules.suscripcion.router import router as suscripcion_router
+from app.modules.telegram import procesador as telegram_procesador
+from app.modules.telegram.router import router as transporte_telegram_router
+from app.modules.telegram.webhook_router import router as telegram_webhook_router
 from app.modules.transportadores.router import router as transportadores_router
 from app.modules.transporte.caja_router import router as transporte_caja_router
 from app.modules.transporte.router import (
@@ -53,6 +58,18 @@ setup_logging()
 logger = get_logger("main")
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # El barrido del bot de Telegram (retoma los mensajes que quedaron a medias) corre en
+    # un hilo propio cada minuto. Sin bot configurado no arranca nada.
+    parar_barrido = telegram_procesador.iniciar_barrido()
+    try:
+        yield
+    finally:
+        if parar_barrido is not None:
+            parar_barrido.set()
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.PROJECT_NAME,
@@ -64,6 +81,7 @@ def create_app() -> FastAPI:
         ),
         docs_url="/docs",
         openapi_url="/openapi.json",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -117,6 +135,8 @@ def create_app() -> FastAPI:
     app.include_router(transporte_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_caja_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_viaticos_router, prefix=f"{prefix}/transporte")
+    app.include_router(transporte_telegram_router, prefix=f"{prefix}/transporte")
+    app.include_router(telegram_webhook_router, prefix=f"{prefix}/telegram")
     app.include_router(transporte_vehiculos_router, prefix=f"{prefix}/transporte/vehiculos")
     app.include_router(transporte_gastos_router, prefix=f"{prefix}/transporte/gastos")
     app.include_router(transporte_mantenimientos_router, prefix=f"{prefix}/transporte/mantenimientos")

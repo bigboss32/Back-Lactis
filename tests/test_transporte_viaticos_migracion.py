@@ -181,7 +181,10 @@ def base_vieja():
 def test_la_migracion_cuelga_de_la_anterior_y_la_cadena_sigue_con_una_sola_cabeza():
     """Dos cabezas de alembic son un deploy roto en Render (`alembic upgrade head` falla)."""
     script = ScriptDirectory.from_config(Config(str(BACK / "alembic.ini")))
-    assert script.get_heads() == [REVISION], f"cabezas: {script.get_heads()}"
+    assert len(script.get_heads()) == 1, f"cabezas: {script.get_heads()}"
+    # Esta migración sigue en la cadena (después vino la del bot de Telegram, así que la
+    # cabeza ya no es ella)
+    assert REVISION in {r.revision for r in script.walk_revisions()}
     migracion = _cargar_migracion()
     assert migracion.revision == REVISION
     assert migracion.down_revision == ANTERIOR

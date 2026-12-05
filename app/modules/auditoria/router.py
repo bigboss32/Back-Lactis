@@ -24,10 +24,11 @@ def listar(
     desde: date | None = Query(None),
     hasta: date | None = Query(None),
 ) -> Page[AuditoriaRead]:
-    items, total = AuditoriaService(db, ctx).listar_filtrado(
+    servicio = AuditoriaService(db, ctx)
+    items, total = servicio.listar_filtrado(
         params, modulo=modulo, accion=accion, usuario_id=usuario_id, desde=desde, hasta=hasta
     )
-    return Page.build(items, total, params)
+    return Page.build(servicio.con_autores(items), total, params)
 
 
 @router.get("/logins", response_model=Page[LoginAuditRead], summary="Auditoría de inicios de sesión")

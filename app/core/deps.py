@@ -115,6 +115,55 @@ Context = Annotated[RequestContext, Depends(get_context)]
 MODULOS_EXENTOS_SUSCRIPCION: tuple[str, ...] = ("suscripcion",)
 
 
+BLOQUEO_EMPRESA_NO_DISPONIBLE = "empresa_no_disponible"
+BLOQUEO_SUSCRIPCION_VENCIDA = "suscripcion_vencida"
+
+
+def bloqueo_de_suscripcion(db: Session, empresa_id: uuid.UUID) -> dict | None:
+    """¿Por qué esta empresa NO puede usar los módulos de negocio? None = puede.
+
+    Si no puede, devuelve un dict con `code` (`empresa_no_disponible` o
+    `suscripcion_vencida`) y, cuando está vencida, `pagada_hasta` y `dias_vencidos`.
+
+    Vive aparte de `_verificar_suscripcion_vigente` porque el bot de Telegram no
+    tiene petición web ni usuario, y aun así tiene que respetar el MISMO paywall:
+    si cada camino calculara el bloqueo a su manera, un conductor podría seguir
+    anotando gastos por Telegram en una empresa que en la web ya está cortada. Es
+    una sola regla, escrita una vez. No mira superadmin ni módulos exentos: eso
+    depende de quién pregunta y lo decide cada llamador.
+    """
+    # Imports perezosos, como en get_current_user: deps.py lo importa todo el mundo
+    from app.modules.empresas.models import Empresa
+    from app.modules.suscripcion.estado import ESTADO_BLOQUEADA, estado_suscripcion
+
+    empresa = db.get(Empresa, empresa_id)
+    # Si la empresa no está, CIERRA. No abre.
+    #
+    # Antes esto caía en un `bloqueo = None` y la empresa borrada pasaba a
+    # TODOS los módulos sin pagar: el soft delete le quitaba el cobro al
+    # cliente en vez de quitarle el acceso, que es justo lo contrario de lo
+    # que espera quien borra un cliente moroso. Cuando no se puede
+    # establecer que está al día, hay que cerrar.
+    if empresa is None or empresa.deleted_at is not None:
+        return {"code": BLOQUEO_EMPRESA_NO_DISPONIBLE}
+    resultado = estado_suscripcion(
+        exenta=empresa.exenta,
+        pagada_hasta=empresa.pagada_hasta,
+        creada=empresa.created_at.date(),
+        hoy=date.today(),
+        dias_aviso=settings.SUSCRIPCION_DIAS_AVISO,
+        dias_gracia=settings.SUSCRIPCION_DIAS_GRACIA,
+        dias_prueba=settings.SUSCRIPCION_DIAS_PRUEBA,
+    )
+    if resultado.estado == ESTADO_BLOQUEADA:
+        return {
+            "code": BLOQUEO_SUSCRIPCION_VENCIDA,
+            "pagada_hasta": resultado.limite.isoformat(),
+            "dias_vencidos": -resultado.dias_restantes,
+        }
+    return None
+
+
 def _verificar_suscripcion_vigente(
     request: Request, db: Session, ctx: RequestContext, modulo: str
 ) -> None:
@@ -125,45 +174,22 @@ def _verificar_suscripcion_vigente(
     # Memoizado en request.state: varios chequeos de permiso en la misma
     # petición no repiten la consulta ni el cálculo.
     if not hasattr(request.state, "suscripcion_bloqueo"):
-        # Imports perezosos, como en get_current_user: deps.py lo importa todo el mundo
-        from app.modules.empresas.models import Empresa
-        from app.modules.suscripcion.estado import ESTADO_BLOQUEADA, estado_suscripcion
-
-        empresa = db.get(Empresa, ctx.empresa_id)
-        # Si la empresa no está, CIERRA. No abre.
-        #
-        # Antes esto caía en un `bloqueo = None` y la empresa borrada pasaba a
-        # TODOS los módulos sin pagar: el soft delete le quitaba el cobro al
-        # cliente en vez de quitarle el acceso, que es justo lo contrario de lo
-        # que espera quien borra un cliente moroso. Cuando no se puede
-        # establecer que está al día, hay que cerrar.
-        if empresa is None or empresa.deleted_at is not None:
-            raise ForbiddenError(
-                "La empresa no está disponible. Contacte al administrador",
-                code="empresa_no_disponible",
-            )
-        resultado = estado_suscripcion(
-            exenta=empresa.exenta,
-            pagada_hasta=empresa.pagada_hasta,
-            creada=empresa.created_at.date(),
-            hoy=date.today(),
-            dias_aviso=settings.SUSCRIPCION_DIAS_AVISO,
-            dias_gracia=settings.SUSCRIPCION_DIAS_GRACIA,
-            dias_prueba=settings.SUSCRIPCION_DIAS_PRUEBA,
-        )
-        bloqueo = None
-        if resultado.estado == ESTADO_BLOQUEADA:
-            bloqueo = {
-                "pagada_hasta": resultado.limite.isoformat(),
-                "dias_vencidos": -resultado.dias_restantes,
-            }
-        request.state.suscripcion_bloqueo = bloqueo
-    if request.state.suscripcion_bloqueo is not None:
+        request.state.suscripcion_bloqueo = bloqueo_de_suscripcion(db, ctx.empresa_id)
+    bloqueo = request.state.suscripcion_bloqueo
+    if bloqueo is None:
+        return
+    if bloqueo["code"] == BLOQUEO_EMPRESA_NO_DISPONIBLE:
         raise ForbiddenError(
-            "La suscripción de la empresa está vencida. Regularice el pago para continuar",
-            code="suscripcion_vencida",
-            extra=request.state.suscripcion_bloqueo,
+            "La empresa no está disponible. Contacte al administrador",
+            code=BLOQUEO_EMPRESA_NO_DISPONIBLE,
         )
+    # El cuerpo del 403 es el de siempre: code, detail, pagada_hasta y dias_vencidos
+    # (el `code` del dict no se repite en `extra`).
+    raise ForbiddenError(
+        "La suscripción de la empresa está vencida. Regularice el pago para continuar",
+        code=BLOQUEO_SUSCRIPCION_VENCIDA,
+        extra={clave: valor for clave, valor in bloqueo.items() if clave != "code"},
+    )
 
 
 def require_permission(modulo: str, accion: str) -> Callable[..., RequestContext]:

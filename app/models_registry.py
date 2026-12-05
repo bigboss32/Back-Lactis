@@ -46,6 +46,14 @@ from app.modules.suscripcion.models import (  # noqa: F401
     FuentePagoSuscripcion,
     PagoSuscripcion,
 )
+from app.modules.telegram.models import (  # noqa: F401
+    IaConsumo,
+    TelegramAvisoViaje,
+    TelegramCodigo,
+    TelegramMensaje,
+    TelegramUpdate,
+    TelegramVinculo,
+)
 from app.modules.transportadores.models import (  # noqa: F401
     Transportador,
     TransportadorRuta,

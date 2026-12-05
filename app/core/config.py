@@ -91,9 +91,90 @@ class Settings(BaseSettings):
     # alguien con malas intenciones) llene el bucket a costa del dueño.
     ADJUNTOS_MAX_POR_DOCUMENTO: int = 20
 
+    # ---- Bot de Telegram (los conductores mandan los gastos del viaje) ----
+    # Mismo trato que Wompi y R2: las llaves viven SOLO en el .env local (gitignored) y
+    # en el dashboard de Render. Vacías por defecto, para que la app arranque sin bot:
+    # el webhook responde 404, el barrido no corre y la página lo avisa.
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_BOT_USERNAME: str = ""  # sin la @, para armar los enlaces t.me/<usuario>
+    TELEGRAM_WEBHOOK_SECRET: str = ""
+    # Opcional: si queda vacía, la URL del webhook se arma con el Host de la petición
+    TELEGRAM_WEBHOOK_URL: str = ""
+    # CERRADO POR DEFECTO: vacía = NINGUNA empresa; "*" = todas; si no, UUID separados
+    # por comas. Cada lectura le cuesta a la plataforma, así que se abre empresa por
+    # empresa y no al revés.
+    TELEGRAM_EMPRESAS_HABILITADAS: str = ""
+    # Por encima de este valor el bot pregunta antes de anotar, aunque lo haya leído bien
+    TELEGRAM_TOPE_PREGUNTAR: int = 1_000_000
+    # Un valor leído SOLO de la foto (sin que el texto lo confirme) por encima de este
+    # tope se pregunta: una foto mal leída no puede meter una cifra grande sin que nadie
+    # la vea.
+    TELEGRAM_TOPE_FOTO: int = 200_000
+    # Lecturas de la IA por día (hora Colombia): por empresa y en toda la plataforma.
+    # Los reintentos también cuentan.
+    TELEGRAM_MAX_LECTURAS_DIA_EMPRESA: int = 200
+    TELEGRAM_MAX_LECTURAS_DIA_GLOBAL: int = 1000
+    # Cuántas horas sirve el enlace de vinculación de un conductor
+    TELEGRAM_CODIGO_HORAS: int = 48
+    # Si el único viaje en curso salió hace más de estos días, el bot pregunta si el
+    # gasto es de ese viaje: un viaje que nadie cerró no debe tragarse gastos de otro.
+    TELEGRAM_DIAS_VIAJE_VIEJO: int = 7
+
+    # ---- IA que lee los gastos (Claude, de Anthropic) ----
+    ANTHROPIC_API_KEY: str = ""
+    TELEGRAM_MODELO_IA: str = "claude-opus-5-5"
+    TELEGRAM_ESFUERZO_IA: str = "low"
+
+    # ---- Notas de voz a texto ----
+    VOZ_PROVEEDOR: str = "openai"  # openai | deepgram
+    OPENAI_API_KEY: str = ""
+    # Configurable porque el nombre del modelo no se probó contra la red
+    VOZ_MODELO: str = "gpt-transcribe"
+    DEEPGRAM_API_KEY: str = ""
+    # Minutos de voz por empresa y por día
+    VOZ_MAX_MINUTOS_DIA_EMPRESA: int = 60
+
+    # A dónde lleva el botón «Ver en Lactis» de los mensajes del bot
+    LACTIS_FRONT_URL: str = "https://lactis.maroa.co"
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"
+
+    # ---- Bot de Telegram: qué está configurado (sin llaves, nada revienta) ----
+    @property
+    def telegram_configurado(self) -> bool:
+        return bool(
+            self.TELEGRAM_BOT_TOKEN and self.TELEGRAM_WEBHOOK_SECRET and self.TELEGRAM_BOT_USERNAME
+        )
+
+    @property
+    def ia_configurada(self) -> bool:
+        return bool(self.ANTHROPIC_API_KEY)
+
+    @property
+    def voz_configurada(self) -> bool:
+        if self.VOZ_PROVEEDOR == "deepgram":
+            return bool(self.DEEPGRAM_API_KEY)
+        return bool(self.OPENAI_API_KEY)
+
+    @property
+    def telegram_bot_id(self) -> int | None:
+        """El número antes de los dos puntos del token. None si no hay token o no es un
+        token con esa forma (así un token mal pegado no tumba el arranque)."""
+        cabeza = self.TELEGRAM_BOT_TOKEN.split(":", 1)[0].strip()
+        return int(cabeza) if cabeza.isdigit() else None
+
+    def telegram_empresa_habilitada(self, empresa_id: object) -> bool:
+        """Vacía = ninguna, "*" = todas; si no, la lista de UUID separados por comas
+        (sin importar mayúsculas ni espacios)."""
+        valor = self.TELEGRAM_EMPRESAS_HABILITADAS.strip()
+        if not valor:
+            return False
+        if valor == "*":
+            return True
+        habilitadas = {parte.strip().lower() for parte in valor.split(",") if parte.strip()}
+        return str(empresa_id).lower() in habilitadas
 
 
 @lru_cache
