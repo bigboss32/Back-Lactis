@@ -1,10 +1,10 @@
-"""Notas de voz a texto (OpenAI o Deepgram, con httpx).
+"""Notas de voz a texto (OpenAI, Deepgram o Gemini, con httpx).
 
 Por qué un servicio aparte: Claude no recibe audio (solo texto, imagen y PDF), y
 correr Whisper dentro de Render no cabe en la memoria del plan (mapa §2.3).
 
-El proveedor se elige con `VOZ_PROVEEDOR` («openai» por defecto, «deepgram» de
-respaldo) y el modelo de OpenAI con `VOZ_MODELO`: el nombre es configurable porque
+El proveedor se elige con `VOZ_PROVEEDOR` (vacía = automático: OpenAI si está su
+llave, si no Deepgram, si no Gemini con la misma llave que lee los gastos) y el modelo de OpenAI con `VOZ_MODELO`: el nombre es configurable porque
 no se probó contra la red, y si OpenAI lo cambia se arregla en Render sin desplegar.
 
 Lo que este módulo NO hace: revisar los topes de consumo. Eso lo hace quien llama
@@ -127,9 +127,54 @@ def transcribir(
     si el proveedor falla o si la respuesta no trae texto donde se espera.
     """
     respaldo = segundos_a_cobrar(duracion_declarada, len(audio))
-    if settings.VOZ_PROVEEDOR == "deepgram":
+    proveedor = settings.voz_proveedor
+    if proveedor is None:
+        raise VozFallida("voz_sin_llave", transitoria=False)
+    if proveedor == "deepgram":
         return _deepgram(audio, mime, respaldo)
+    if proveedor == "gemini":
+        return _gemini(audio, mime, respaldo)
     return _openai(audio, mime, nombre, respaldo)
+
+
+# Corto y sin ejemplos: una pista larga contamina la transcripción (se vio con Whisper).
+GEMINI_TOPES_VOZ = (8000, 16000)
+
+PEDIDO_GEMINI = (
+    "Transcriba literalmente esta nota de voz en español de Colombia. Devuelva solo lo "
+    "que se dice, sin comentarios ni comillas. Si no se entiende nada, devuelva un texto vacío."
+)
+
+
+def _gemini(audio: bytes, mime: str | None, respaldo: int) -> Transcripcion:
+    """La nota de voz con Gemini, con la misma llave que lee los gastos. Gemini no
+    reporta la duración: se usa la estimada (la de Telegram)."""
+    import base64
+
+    from app.modules.telegram import gemini
+
+    tipo = (mime or "audio/ogg").split(";", 1)[0].strip() or "audio/ogg"
+    partes = [
+        {"inlineData": {"mimeType": tipo, "data": base64.standard_b64encode(audio).decode("ascii")}},
+        {"text": PEDIDO_GEMINI},
+    ]
+    # El modelo piensa antes de contestar y eso gasta del mismo tope: si se acaba, el texto
+    # sale cortado (y los gastos del final se perderían sin decirlo) o vacío. Se reintenta
+    # una vez con el doble; si tampoco alcanza, falla en vez de anotar media nota.
+    for tope in GEMINI_TOPES_VOZ:
+        try:
+            resp = gemini.generar(partes, max_tokens=tope)
+        except gemini.ErrorGemini as e:
+            motivo = "voz_red:gemini" if e.motivo == "ia_red" else f"voz_{e.motivo.removeprefix('ia_')}:gemini"
+            raise VozFallida(motivo[:30], transitoria=e.transitoria) from None
+        if resp.rechazada:
+            raise VozFallida("voz_rechazo:gemini", transitoria=False)
+        if resp.fin == "MAX_TOKENS":
+            continue
+        if resp.fin not in ("", "STOP"):
+            raise VozFallida(f"voz_fin:{resp.fin}"[:30], transitoria=True)
+        return Transcripcion(texto=resp.texto.strip(), segundos=respaldo)
+    raise VozFallida("voz_max_tokens:gemini", transitoria=False)
 
 
 def _openai(audio: bytes, mime: str | None, nombre: str | None, respaldo: int) -> Transcripcion:

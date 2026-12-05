@@ -101,6 +101,10 @@ class TelegramEstado(BaseSchema):
     bot_configurado: bool
     ia_configurada: bool
     voz_configurada: bool
+    # A quién se le mandan los mensajes, para el párrafo de privacidad («Google (Gemini)»,
+    # «Anthropic (Claude)», «OpenAI», «Deepgram»). None si no está configurado.
+    ia_servicio: str | None = None
+    voz_servicio: str | None = None
     habilitado: bool  # si el bot está abierto para esta empresa
     bot_usuario: str | None = None  # sin la @
     # El propio: el pendiente si alguien abrió su enlace y falta confirmar; si no, el activo.

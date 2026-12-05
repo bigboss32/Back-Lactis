@@ -120,13 +120,19 @@ class Settings(BaseSettings):
     # gasto es de ese viaje: un viaje que nadie cerró no debe tragarse gastos de otro.
     TELEGRAM_DIAS_VIAJE_VIEJO: int = 7
 
-    # ---- IA que lee los gastos (Claude, de Anthropic) ----
+    # ---- IA que lee los gastos: Claude (Anthropic) o Gemini (Google) ----
+    # Vacía = automático: Claude si está ANTHROPIC_API_KEY; si no, Gemini si está
+    # GEMINI_API_KEY. "anthropic" o "gemini" la fijan (y sin su llave, no hay IA).
+    IA_PROVEEDOR: str = ""
     ANTHROPIC_API_KEY: str = ""
     TELEGRAM_MODELO_IA: str = "claude-opus-5-5"
     TELEGRAM_ESFUERZO_IA: str = "low"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODELO: str = "gemini-flash-latest"
 
     # ---- Notas de voz a texto ----
-    VOZ_PROVEEDOR: str = "openai"  # openai | deepgram
+    # Vacía = automático: OpenAI si está su llave; si no, Deepgram; si no, Gemini.
+    VOZ_PROVEEDOR: str = ""  # "" | openai | deepgram | gemini
     OPENAI_API_KEY: str = ""
     # Configurable porque el nombre del modelo no se probó contra la red
     VOZ_MODELO: str = "gpt-transcribe"
@@ -149,14 +155,34 @@ class Settings(BaseSettings):
         )
 
     @property
+    def ia_proveedor(self) -> str | None:
+        """Quién lee los gastos: "anthropic", "gemini" o None si falta la llave."""
+        llaves = {"anthropic": self.ANTHROPIC_API_KEY, "gemini": self.GEMINI_API_KEY}
+        fijo = self.IA_PROVEEDOR.strip().lower()
+        if fijo in llaves:
+            return fijo if llaves[fijo] else None
+        return next((nombre for nombre, llave in llaves.items() if llave), None)
+
+    @property
     def ia_configurada(self) -> bool:
-        return bool(self.ANTHROPIC_API_KEY)
+        return self.ia_proveedor is not None
+
+    @property
+    def voz_proveedor(self) -> str | None:
+        """Quién pasa las notas de voz a texto: "openai", "deepgram", "gemini" o None."""
+        llaves = {
+            "openai": self.OPENAI_API_KEY,
+            "deepgram": self.DEEPGRAM_API_KEY,
+            "gemini": self.GEMINI_API_KEY,
+        }
+        fijo = self.VOZ_PROVEEDOR.strip().lower()
+        if fijo in llaves:
+            return fijo if llaves[fijo] else None
+        return next((nombre for nombre, llave in llaves.items() if llave), None)
 
     @property
     def voz_configurada(self) -> bool:
-        if self.VOZ_PROVEEDOR == "deepgram":
-            return bool(self.DEEPGRAM_API_KEY)
-        return bool(self.OPENAI_API_KEY)
+        return self.voz_proveedor is not None
 
     @property
     def telegram_bot_id(self) -> int | None:

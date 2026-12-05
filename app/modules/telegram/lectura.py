@@ -472,6 +472,8 @@ def leer(
     """
     if not settings.ia_configurada:
         raise LecturaFallida("sin_ia", transitoria=False)
+    if settings.ia_proveedor == "gemini":
+        return _leer_con_gemini(contenido, antes_de_cada_llamada)
 
     import anthropic
 
@@ -541,3 +543,67 @@ def leer(
 
 def _uso_o_nada(uso: dict[str, Any]) -> dict[str, Any] | None:
     return uso if uso["llamadas"] else None
+
+
+# ------------------------------------------------------------- con Gemini
+def _leer_con_gemini(
+    contenido: list[dict[str, Any]],
+    antes_de_cada_llamada: Callable[[], None] | None,
+) -> tuple[LecturaMensaje, dict[str, Any]]:
+    """La misma lectura con Gemini (Google): el mismo prompt, el mismo esquema (pasado a
+    `responseSchema`) y la misma validación con Pydantic. Las reglas de plata no
+    cambian: `valor_literal` sigue sin bastar por sí solo (montos.py lo verifica)."""
+    from app.modules.telegram import gemini
+
+    uso: dict[str, Any] = {
+        "modelo": None,
+        "request_id": None,
+        "entrada": 0,
+        "salida": 0,
+        "cache_leida": 0,
+        "cache_escrita": 0,
+        "llamadas": 0,
+        "respaldo": False,
+        "proveedor": "gemini",
+    }
+    partes = gemini.partes_de(contenido)
+    max_tokens = MAX_TOKENS
+    for intento in (1, 2):
+        if antes_de_cada_llamada is not None:
+            antes_de_cada_llamada()
+        try:
+            resp = gemini.generar(
+                partes, sistema=SISTEMA_LECTURA, esquema=ESQUEMA_GEMINI, max_tokens=max_tokens
+            )
+        except gemini.ErrorGemini as e:
+            raise LecturaFallida(e.motivo, transitoria=e.transitoria, uso=_uso_o_nada(uso)) from None
+        uso["llamadas"] += 1
+        uso["modelo"] = resp.modelo or settings.GEMINI_MODELO[:40]
+        uso["request_id"] = resp.request_id
+        uso["entrada"] += resp.entrada
+        uso["salida"] += resp.salida
+        uso["cache_leida"] += resp.cache_leida
+        if resp.rechazada:
+            uso["rechazo"] = resp.bloqueo or resp.fin
+            raise LecturaFallida("ia_rechazo", transitoria=False, uso=uso)
+        if resp.fin == "MAX_TOKENS" and intento == 1:
+            max_tokens = MAX_TOKENS_REINTENTO
+            continue
+        if resp.fin == "MAX_TOKENS":
+            break
+        if not resp.texto.strip():
+            raise LecturaFallida("ia_sin_texto", transitoria=True, uso=uso)
+        try:
+            return LecturaMensaje.model_validate_json(resp.texto), uso
+        except ValueError:
+            raise LecturaFallida("ia_salida_invalida", transitoria=(intento == 1), uso=uso) from None
+    raise LecturaFallida("ia_max_tokens", transitoria=False, uso=uso)
+
+
+def _esquema_gemini() -> dict[str, Any]:
+    from app.modules.telegram.gemini import esquema_gemini
+
+    return esquema_gemini(ESQUEMA_LECTURA)
+
+
+ESQUEMA_GEMINI: dict[str, Any] = _esquema_gemini()

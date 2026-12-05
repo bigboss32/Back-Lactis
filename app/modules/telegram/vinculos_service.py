@@ -828,6 +828,8 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
             bot_configurado=settings.telegram_configurado,
             ia_configurada=settings.ia_configurada,
             voz_configurada=settings.voz_configurada,
+            ia_servicio=textos.NOMBRE_SERVICIO.get(settings.ia_proveedor or ""),
+            voz_servicio=textos.NOMBRE_SERVICIO.get(settings.voz_proveedor or ""),
             habilitado=settings.telegram_empresa_habilitada(self.ctx.empresa_id),
             bot_usuario=settings.TELEGRAM_BOT_USERNAME.lstrip("@") or None,
             mi_vinculo=mi_vinculo,

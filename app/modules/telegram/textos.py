@@ -71,6 +71,14 @@ LARGO_TEXTO_CITADO = 600
 LARGO_TRANSCRIPCION_CITADA = 300
 LARGO_CONCEPTO = 200  # vehiculo_gastos.concepto
 LARGO_MENSAJE_ORIGINAL = 1000  # vehiculo_gastos.mensaje_original
+
+# Cómo se nombra cada servicio de IA en la página de Telegram (párrafo de privacidad).
+NOMBRE_SERVICIO = {
+    "anthropic": "Anthropic (Claude)",
+    "gemini": "Google (Gemini)",
+    "openai": "OpenAI",
+    "deepgram": "Deepgram",
+}
 LARGO_TITULO_NOTIFICACION = 200  # notificaciones.titulo
 LARGO_MENSAJE_NOTIFICACION = 500  # notificaciones.mensaje
 
