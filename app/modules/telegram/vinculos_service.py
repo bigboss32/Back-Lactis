@@ -830,6 +830,7 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
             voz_configurada=settings.voz_configurada,
             ia_servicio=textos.NOMBRE_SERVICIO.get(settings.ia_proveedor or ""),
             voz_servicio=textos.NOMBRE_SERVICIO.get(settings.voz_proveedor or ""),
+            habla_servicio="ElevenLabs" if settings.habla_configurada else None,
             habilitado=settings.telegram_empresa_habilitada(self.ctx.empresa_id),
             bot_usuario=settings.TELEGRAM_BOT_USERNAME.lstrip("@") or None,
             mi_vinculo=mi_vinculo,
@@ -1060,6 +1061,16 @@ def canjear_codigo(
             return ResultadoCanje(
                 CANJE_YA_VINCULADO, textos.ya_vinculado_conductor(empresa.nombre),
                 vinculo_id=suyo.id, empresa_id=suyo.empresa_id, teclado_fijo=True,
+            )
+        if (
+            suyo is not None and suyo.tipo == VINCULO_USUARIO and suyo.deleted_at is None
+            and suyo.estado == VINCULO_PENDIENTE and suyo.telegram_user_id == telegram_user_id
+        ):
+            # El dueño abre otra vez SU enlace (o el reintento de un canje cuya respuesta
+            # no salió): sigue pendiente de confirmar, «ese enlace no sirve» sería falso.
+            return ResultadoCanje(
+                CANJE_USUARIO_PENDIENTE, textos.dueno_falta_confirmar(),
+                vinculo_id=suyo.id, empresa_id=suyo.empresa_id,
             )
         return ResultadoCanje(CANJE_INVALIDO, textos.codigo_invalido())
     if _utc(fila.vence_en) <= ahora:

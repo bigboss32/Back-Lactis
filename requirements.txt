@@ -80,3 +80,5 @@ anthropic==2.17.0
 # dependencias: no agrega nada a la imagen de Docker.
 segno==1.6.6
 pytest==8.3.5
+# pypdf: cuenta las páginas de un recibo en PDF (A9: de 1 a 3). Sin él se cuentan a mano.
+pypdf==6.19.0

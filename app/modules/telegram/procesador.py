@@ -41,7 +41,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterator
 
@@ -55,7 +55,7 @@ from app.core.fechas import hoy_colombia
 from app.core.logging_config import get_logger
 from app.core.storage import HORA_COLOMBIA
 from app.modules.telegram import lectura as lectura_ia
-from app.modules.telegram import textos, voz
+from app.modules.telegram import habla, textos, voz
 from app.modules.telegram.cliente import ArchivoMuyGrande, TelegramError
 from app.modules.telegram.decision import (
     Opcion,
@@ -75,6 +75,7 @@ from app.modules.telegram.models import (
     MOTIVO_BOT_APAGADO,
     MOTIVO_SUSCRIPCION,
     MOTIVO_TOPE_IA,
+    MOTIVO_TOPE_VOZ,
     PREGUNTA_FALTA_DATO,
     RESULTADO_ANOTADO,
     RESULTADO_ERROR,
@@ -86,6 +87,7 @@ from app.modules.telegram.models import (
     UPDATE_PROCESADO,
     UPDATE_PROCESANDO,
     UPDATE_TIPO_CALLBACK,
+    UPDATE_TIPO_EDITADO,
     UPDATE_TIPO_MENSAJE,
     UPDATE_TIPO_OTRO,
     VINCULO_ACTIVO,
@@ -100,6 +102,7 @@ from app.modules.telegram.models import (
 from app.modules.telegram.montos import montos_en_texto
 from app.modules.telegram.vinculos_service import (
     CANJE_CONDUCTOR,
+    CANJE_INVALIDO,
     AvisoTelegram,
     TelegramVinculoService,
     canjear_codigo,
@@ -142,6 +145,8 @@ DIAS_BAJA_RECIENTE = 90  # quien fue conductor hasta hace esto recibe «Ya no es
 RAFAGA_MAX_MENSAJES = 20  # T14: 20 mensajes en 10 minutos por conductor
 RAFAGA_MINUTOS = 10
 ERROR_RAFAGA = "rafaga"  # marca del update que se ignoró por la ráfaga
+CLAVE_AVISOS_CANJE = "_avisos_canje"  # en el payload: avisos del canje que no salieron
+CLAVE_RESPUESTA_ID = "_respuesta_message_id"  # en el payload: el mensaje con que se contestó
 
 MAX_TEXTO_FUENTE = 2000  # telegram_mensajes.texto
 MAX_BYTES_FOTO = 20 * 1024 * 1024  # lo máximo que deja bajar getFile
@@ -413,7 +418,10 @@ def _clasificar(datos: dict) -> tuple[str, int | None, int | None]:
     if isinstance(mensaje, dict):
         remitente = mensaje.get("from") or {}
         chat = mensaje.get("chat") or {}
-        return UPDATE_TIPO_MENSAJE, _entero(remitente.get("id")), _entero(chat.get("id"))
+        # Un editado no es un mensaje nuevo: no cuenta para la ráfaga (la ubicación en vivo
+        # manda uno cada pocos segundos) ni recibe el «no pude leer».
+        tipo = UPDATE_TIPO_MENSAJE if isinstance(datos.get("message"), dict) else UPDATE_TIPO_EDITADO
+        return tipo, _entero(remitente.get("id")), _entero(chat.get("id"))
     callback = datos.get("callback_query")
     if isinstance(callback, dict):
         remitente = callback.get("from") or {}
@@ -548,6 +556,18 @@ def _sumar_voz_sin_tope(db: Session, empresa_id: uuid.UUID, segundos: int) -> No
     )
 
 
+def _devolver_voz(db: Session, empresa_id: uuid.UUID, segundos: int, dia: date) -> None:
+    """Resta los segundos que se cobraron antes de una transcripción que no se hizo."""
+    if segundos <= 0:
+        return
+    db.execute(
+        update(IaConsumo)
+        .where(IaConsumo.empresa_id == empresa_id, IaConsumo.dia == dia, IaConsumo.segundos_voz >= segundos)
+        .values(segundos_voz=IaConsumo.segundos_voz - segundos)
+        .execution_options(synchronize_session=False)
+    )
+
+
 # ================================================================ contestar
 def contestar(
     db: Session,
@@ -579,8 +599,26 @@ def contestar(
     )
     if fila is not None:
         fila.respondido = True
+        if isinstance(message_id, int):
+            # Para saber cuál fue el último mensaje del bot (U3, `_ultimo_mensaje_del_bot`).
+            fila.payload = {**(fila.payload or {}), CLAVE_RESPUESTA_ID: message_id}
     db.commit()
+    hablar_si_fue_voz(db, cliente, origen, texto)
     return message_id
+
+
+def hablar_si_fue_voz(db: Session, cliente: Any, origen: Any, texto: str) -> None:
+    """Si lo que se contesta es una nota de voz del conductor, la respuesta sale también
+    en voz (después del texto; si no sale, no pasa nada). Llámela con todo guardado."""
+    if getattr(origen, "clase", None) != CLASE_VOZ:
+        return
+    empresa_id = getattr(origen, "empresa_id", None)
+    if empresa_id is None:
+        return
+    habla.responder_en_voz(
+        db, cliente, empresa_id=empresa_id, chat_id=origen.chat_id, texto=texto,
+        vinculo_id=getattr(origen, "vinculo_id", None),
+    )
 
 
 def marcar_respondido(db: Session, origen: Any) -> None:
@@ -627,10 +665,11 @@ def avisar_duenos(
     return enviados
 
 
-def mandar_avisos_canje(cliente: Any, avisos: Sequence[AvisoTelegram]) -> None:
+def mandar_avisos_canje(cliente: Any, avisos: Sequence[AvisoTelegram]) -> list[AvisoTelegram]:
     """Los avisos que devuelve el canje o el desvincular (vinculos_service), respetando
     `con_sonido`: «X vinculó su Telegram» va sin sonido; «el Telegram de X cambió» va con
-    sonido (A7)."""
+    sonido (A7). Devuelve los que no salieron por un error pasajero (red, 5xx, 429)."""
+    fallidos = []
     for aviso in avisos:
         try:
             cliente.enviar(
@@ -638,6 +677,9 @@ def mandar_avisos_canje(cliente: Any, avisos: Sequence[AvisoTelegram]) -> None:
             )
         except TelegramError as exc:
             logger.warning("Telegram: no salió un aviso de vínculo (%s)", exc.codigo)
+            if exc.codigo is None or exc.codigo == 429 or exc.codigo >= 500:
+                fallidos.append(aviso)
+    return fallidos
 
 
 # ======================================================= registro de mensajes
@@ -917,6 +959,40 @@ def _tomar(db: Session, bot_id: int, update_id: int, ahora: datetime) -> bool:
     return resultado.rowcount == 1
 
 
+# Los mensajes de un mismo Telegram se atienden de a uno en este proceso: «almuerzo» y
+# «15 mil» mandados seguidos se leían en paralelo, el segundo no veía la pregunta del
+# primero y quedaban dos preguntas abiertas (y la continuación perdida). Con el turno,
+# el segundo espera a que el primero deje su pregunta y se lee junto con ella.
+_turnos: dict[int, threading.Lock] = {}
+_turnos_guarda = threading.Lock()
+SEGUNDOS_ESPERA_TURNO = 120  # más que una lectura lenta; después sigue sin esperar
+
+
+class _Turno:
+    def __init__(self, candado: threading.Lock | None) -> None:
+        self.candado = candado
+        self.tomado = False
+
+    def __enter__(self) -> "_Turno":
+        if self.candado is not None:
+            self.tomado = self.candado.acquire(timeout=SEGUNDOS_ESPERA_TURNO)
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self.tomado and self.candado is not None:
+            self.candado.release()
+
+
+def _turno_del_remitente(fila: TelegramUpdate) -> _Turno:
+    """El turno de quien mandó el mensaje (solo mensajes nuevos: los toques y los
+    editados no leen nada y no tienen que esperar)."""
+    if fila.tipo != UPDATE_TIPO_MENSAJE or fila.telegram_user_id is None:
+        return _Turno(None)
+    with _turnos_guarda:
+        candado = _turnos.setdefault(fila.telegram_user_id, threading.Lock())
+    return _Turno(candado)
+
+
 def procesar_update(bot_id: int, update_id: int, ahora: datetime | None = None) -> str | None:
     """Atiende un update. Devuelve el estado en que quedó, o None si no le tocaba (otro
     hilo lo tiene, ya se procesó, ya gastó sus intentos o su error no cumplió la espera)."""
@@ -928,9 +1004,12 @@ def procesar_update(bot_id: int, update_id: int, ahora: datetime | None = None) 
         fila = db.get(TelegramUpdate, (bot_id, update_id))
         if fila is None:  # pragma: no cover - se acaba de tomar
             return None
+        turno = _turno_del_remitente(fila)
+        db.commit()  # nada de transacción abierta mientras espera su turno
         try:
-            cliente = nuevo_cliente()
-            estado = _despachar(db, cliente, fila)
+            with turno:
+                cliente = nuevo_cliente()
+                estado = _despachar(db, cliente, fila)
         except FallaPasajera as exc:
             db.rollback()
             return _fallo(db, cliente, bot_id, update_id, exc.motivo)
@@ -947,10 +1026,13 @@ def procesar_update(bot_id: int, update_id: int, ahora: datetime | None = None) 
             if exc.transitorio:
                 return _fallo(db, cliente, bot_id, update_id, f"telegram_{exc.codigo or 'red'}")
             # Un 4xx de Telegram (el conductor bloqueó el bot, un chat que ya no existe):
-            # reintentar no lo arregla y tampoco hay cómo avisarle.
+            # reintentar no lo arregla y tampoco hay cómo avisarle. Pero un 4xx al BAJAR su
+            # foto o su nota (getFile: «wrong file_id», archivo que ya no está) no dice nada
+            # del chat: se le pide que la mande otra vez, en vez de perderla callado.
+            del_archivo = exc.metodo in ("getFile", "descarga")
             return _fallo(
                 db, cliente, bot_id, update_id, f"telegram_{exc.codigo}", definitivo=True,
-                avisar=False,
+                avisar=del_archivo,
             )
         except Exception as exc:  # noqa: BLE001 - se registra y se reintenta
             db.rollback()
@@ -1050,13 +1132,14 @@ def _despachar(db: Session, cliente: Any, fila: TelegramUpdate) -> str:
     conductor = _vinculo_conductor(db, telegram_user_id)
     comando, argumento = _comando(texto)
     if comando == "start" and argumento:
-        return _canjear(db, cliente, origen, remitente, argumento)
+        desconocido = conductor is None and not _vinculos_dueno(db, telegram_user_id)
+        return _canjear(db, cliente, origen, remitente, argumento, fila, desconocido=desconocido)
     if conductor is not None:
         # Pegó su enlace (o solo el código) en el chat: es un canje, no un gasto que
         # tenga que leer Claude.
         codigo = codigo_en_texto(texto) if not comando else None
         if codigo and ("start=" in texto or texto.strip() == codigo):
-            return _canjear(db, cliente, origen, remitente, codigo)
+            return _canjear(db, cliente, origen, remitente, codigo, fila)
         return _atender_conductor(db, cliente, fila, mensaje, conductor, comando)
 
     duenos = _vinculos_dueno(db, telegram_user_id)
@@ -1066,7 +1149,7 @@ def _despachar(db: Session, cliente: Any, fila: TelegramUpdate) -> str:
     # Desconocido: si pegó el enlace o el código en vez de tocar INICIAR (U2), se canjea.
     codigo = codigo_en_texto(texto) if not comando else None
     if codigo:
-        return _canjear(db, cliente, origen, remitente, codigo)
+        return _canjear(db, cliente, origen, remitente, codigo, fila, desconocido=True)
     return _atender_desconocido(db, cliente, fila, origen)
 
 
@@ -1104,9 +1187,20 @@ def _vinculos_dueno(db: Session, telegram_user_id: int) -> list[TelegramVinculo]
 
 
 # ------------------------------------------------------------------- vincular
-def _canjear(db: Session, cliente: Any, origen: Origen, remitente: dict, codigo: str) -> str:
+def _canjear(
+    db: Session, cliente: Any, origen: Origen, remitente: dict, codigo: str,
+    fila: TelegramUpdate | None = None, *, desconocido: bool = False,
+) -> str:
     """/start <código> (1.3) o el código pegado: se canjea, commit, y DESPUÉS se contesta
-    (con el teclado fijo si es conductor, U8) y salen los avisos (A7, A8)."""
+    (con el teclado fijo si es conductor, U8) y salen los avisos (A7, A8).
+
+    `desconocido`: quien escribe no está vinculado. Un código bueno siempre se
+    canjea, pero el «ese enlace no sirve» cuenta para el tope de U2 (3 respuestas en
+    24 h): «/start basura» sin parar ya no saca una respuesta por cada intento."""
+    callar = (
+        desconocido and fila is not None
+        and _respuestas_a_desconocido(db, fila) >= MAX_RESPUESTAS_DESCONOCIDO
+    )
     nombre = " ".join(
         p for p in (remitente.get("first_name"), remitente.get("last_name")) if p
     )
@@ -1115,10 +1209,26 @@ def _canjear(db: Session, cliente: Any, origen: Origen, remitente: dict, codigo:
         telegram_user_id=remitente["id"], chat_id=origen.chat_id,
         telegram_usuario=remitente.get("username"), telegram_nombre=nombre or None,
     )
+    if desconocido and fila is not None and resultado.resultado == CANJE_INVALIDO:
+        if callar:
+            db.commit()
+            return UPDATE_IGNORADO
+        fila.error = MARCA_DESCONOCIDO
     db.commit()
+    # Los avisos a los dueños van ANTES de la respuesta: si la respuesta falla, el update
+    # se reintenta y ese reintento ya no canjea (el código quedó usado), así que los
+    # avisos que no hubieran salido no salían nunca.
+    # Los que no salieron en un intento anterior de ESTE update (quedaron en su payload).
+    payload = dict(fila.payload or {}) if fila is not None else {}
+    pendientes = [AvisoTelegram(**a) for a in payload.pop(CLAVE_AVISOS_CANJE, None) or ()]
+    fallidos = mandar_avisos_canje(cliente, [*pendientes, *resultado.avisos])
+    if fila is not None and (fallidos or pendientes):
+        if fallidos:
+            payload[CLAVE_AVISOS_CANJE] = [asdict(a) for a in fallidos]
+        fila.payload = payload
+        db.commit()
     teclado = _teclado_conductor() if resultado.teclado_fijo else None
     contestar(db, cliente, origen, resultado.respuesta, teclado=teclado)
-    mandar_avisos_canje(cliente, resultado.avisos)
     if resultado.resultado == CANJE_CONDUCTOR:
         logger.info("Telegram: conductor vinculado (vínculo %s)", resultado.vinculo_id)
     return UPDATE_PROCESADO
@@ -1127,8 +1237,22 @@ def _canjear(db: Session, cliente: Any, origen: Origen, remitente: dict, codigo:
 def _atender_desconocido(db: Session, cliente: Any, fila: TelegramUpdate, origen: Origen) -> str:
     """U2: se le contesta hasta 3 veces en 24 h; después se calla, para que el bot no sirva
     de altavoz a quien le escriba sin parar."""
+    if _respuestas_a_desconocido(db, fila) >= MAX_RESPUESTAS_DESCONOCIDO:
+        return UPDATE_IGNORADO
+    fila.error = MARCA_DESCONOCIDO
+    baja = _baja_reciente(db, fila.telegram_user_id)
+    if baja is not None:
+        # Fue conductor y lo desvincularon: no es que «todavía no» esté vinculado.
+        contestar(db, cliente, origen, textos.desvinculado_escribe(_nombre_empresa(db, baja.empresa_id)))
+    else:
+        contestar(db, cliente, origen, textos.desconocido())
+    return UPDATE_PROCESADO
+
+
+def _respuestas_a_desconocido(db: Session, fila: TelegramUpdate) -> int:
+    """Cuántas veces se le contestó como desconocido en las últimas 24 h (sin este update)."""
     desde = (_utc(fila.recibido_en) or _ahora()) - timedelta(hours=HORAS_DESCONOCIDO)
-    respondidos = db.scalar(
+    return db.scalar(
         select(func.count())
         .select_from(TelegramUpdate)
         .where(
@@ -1141,16 +1265,6 @@ def _atender_desconocido(db: Session, cliente: Any, fila: TelegramUpdate, origen
             or_(TelegramUpdate.bot_id != fila.bot_id, TelegramUpdate.update_id != fila.update_id),
         )
     ) or 0
-    if respondidos >= MAX_RESPUESTAS_DESCONOCIDO:
-        return UPDATE_IGNORADO
-    fila.error = MARCA_DESCONOCIDO
-    baja = _baja_reciente(db, fila.telegram_user_id)
-    if baja is not None:
-        # Fue conductor y lo desvincularon: no es que «todavía no» esté vinculado.
-        contestar(db, cliente, origen, textos.desvinculado_escribe(_nombre_empresa(db, baja.empresa_id)))
-    else:
-        contestar(db, cliente, origen, textos.desconocido())
-    return UPDATE_PROCESADO
 
 
 def _baja_reciente(db: Session, telegram_user_id: int | None) -> TelegramVinculo | None:
@@ -1190,11 +1304,23 @@ def _atender_editado(db: Session, cliente: Any, fila: TelegramUpdate, mensaje: d
     remitente = mensaje.get("from") or {}
     if chat.get("type") != "private" or not _entero(remitente.get("id")):
         return UPDATE_IGNORADO
+    if mensaje.get("location") is not None or mensaje.get("live_period") is not None:
+        # La ubicación en vivo llega como un editado cada pocos segundos: no es un gasto
+        # ni algo que corregir, y contestar cada una llenaba el chat.
+        return UPDATE_IGNORADO
     vinculo = _vinculo_conductor(db, remitente["id"])
     if vinculo is None:
         return UPDATE_IGNORADO
     origen = Origen(fila.bot_id, fila.update_id, chat["id"], mensaje.get("message_id"))
-    contestar(db, cliente, origen, textos.mensaje_editado(), responder=True)
+    anotado = mensaje.get("message_id") is not None and db.scalar(
+        select(TelegramMensaje.id).where(
+            TelegramMensaje.vinculo_id == vinculo.id,
+            TelegramMensaje.chat_id == chat["id"],
+            TelegramMensaje.telegram_message_id == mensaje["message_id"],
+            TelegramMensaje.resultado == RESULTADO_ANOTADO,
+        ).limit(1)
+    ) is not None
+    contestar(db, cliente, origen, textos.mensaje_editado(anotado), responder=True)
     return UPDATE_PROCESADO
 
 
@@ -1331,19 +1457,37 @@ def _escribiendo(cliente: Any, chat_id: int) -> None:
             pass
 
 
+def _enviado_en(payload: dict | None) -> int | None:
+    """La hora (epoch) en que el conductor mandó el mensaje, según Telegram."""
+    fecha = ((payload or {}).get("message") or {}).get("date")
+    return fecha if isinstance(fecha, int) and not isinstance(fecha, bool) else None
+
+
 def _excede_rafaga(db: Session, fila: TelegramUpdate) -> bool:
-    """Más de 20 mensajes del mismo Telegram en los 10 minutos que terminan en este."""
+    """Más de 20 mensajes del mismo Telegram en los 10 minutos que terminan en este.
+
+    Cuentan los que LLEGARON en esos 10 minutos y además se MANDARON en esos 10 minutos:
+    después de una caída del servidor Telegram entrega de golpe lo que el conductor mandó
+    espaciado durante una hora, y eso no es una ráfaga (antes se ignoraban sus gastos)."""
     hasta = _utc(fila.recibido_en) or _ahora()
-    cuantos = db.scalar(
-        select(func.count())
-        .select_from(TelegramUpdate)
-        .where(
+    ventana = timedelta(minutes=RAFAGA_MINUTOS)
+    payloads = db.scalars(
+        select(TelegramUpdate.payload).where(
             TelegramUpdate.telegram_user_id == fila.telegram_user_id,
             TelegramUpdate.tipo == UPDATE_TIPO_MENSAJE,
-            TelegramUpdate.recibido_en >= hasta - timedelta(minutes=RAFAGA_MINUTOS),
+            TelegramUpdate.recibido_en >= hasta - ventana,
             TelegramUpdate.recibido_en <= hasta,
         )
-    ) or 0
+    ).all()
+    propio = _enviado_en(fila.payload)
+    if propio is None:
+        return len(payloads) > RAFAGA_MAX_MENSAJES
+    segundos = ventana.total_seconds()
+    cuantos = 0
+    for p in payloads:
+        enviado = _enviado_en(p)
+        if enviado is None or propio - segundos <= enviado <= propio + segundos:
+            cuantos += 1
     return cuantos > RAFAGA_MAX_MENSAJES
 
 
@@ -1468,6 +1612,20 @@ def _ultimo_mensaje_del_bot(db: Session, vinculo: TelegramVinculo, ahora: dateti
         for e in (bandeja or [])
         if isinstance(e, dict) and e.get("rol") == "conductor" and isinstance(e.get("message_id"), int)
     ]
+    # Lo que se le contestó fuera de las bandejas (el saldo, «lo de hoy», la ayuda): un
+    # «ok» después de eso es un acuse de recibo, no un «sí» a la pregunta de antes.
+    if vinculo.telegram_user_id is not None:
+        payloads = db.scalars(
+            select(TelegramUpdate.payload).where(
+                TelegramUpdate.telegram_user_id == vinculo.telegram_user_id,
+                TelegramUpdate.respondido.is_(True),
+                TelegramUpdate.recibido_en >= ahora - timedelta(hours=HORAS_PREGUNTA_ABIERTA),
+            )
+        ).all()
+        ids += [
+            p[CLAVE_RESPUESTA_ID] for p in payloads
+            if isinstance(p, dict) and isinstance(p.get(CLAVE_RESPUESTA_ID), int)
+        ]
     return max(ids) if ids else None
 
 
@@ -1613,12 +1771,13 @@ def _preparar_voz(db: Session, cliente: Any, entrante: MensajeEntrante, mensaje:
         contestar(db, cliente, entrante, textos.voz_muy_larga(), responder=True)
         return UPDATE_PROCESADO
     cobrados = voz.segundos_a_cobrar(duracion, len(audio))
+    dia_cobro = hoy_colombia()
     try:
-        consumir(db, entrante.empresa_id, segundos=cobrados)
+        consumir(db, entrante.empresa_id, segundos=cobrados, dia=dia_cobro)
         db.commit()
     except TopeAlcanzado:
         db.rollback()
-        return _no_puedo_anotar(db, cliente, entrante, MOTIVO_TOPE_IA, textos.aviso_dueno_tope_voz())
+        return _no_puedo_anotar(db, cliente, entrante, MOTIVO_TOPE_VOZ, textos.aviso_dueno_tope_voz())
     try:
         transcripcion = voz.transcribir(
             audio, audio_info.get("mime_type"), nombre=audio_info.get("file_name"),
@@ -1626,6 +1785,10 @@ def _preparar_voz(db: Session, cliente: Any, entrante: MensajeEntrante, mensaje:
         )
     except voz.VozFallida as exc:
         if exc.transitoria:
+            # La transcripción no se hizo (red, 5xx, 429): lo cobrado se devuelve, o el
+            # reintento del update lo cobraba otra vez y el tope se gastaba en fallas.
+            _devolver_voz(db, entrante.empresa_id, cobrados, dia_cobro)
+            db.commit()
             raise FallaPasajera(exc.motivo) from None
         if exc.motivo == "voz_sin_llave":
             contestar(db, cliente, entrante, textos.voz_no_disponible(), responder=True)
@@ -1747,6 +1910,7 @@ def _contenido_para_claude(
         imagen=imagen,
         imagen_tipo=imagen_tipo,
         pdf=pdf,
+        fecha_anterior=_utc(anterior.fecha_mensaje) if anterior is not None else None,
     )
 
 

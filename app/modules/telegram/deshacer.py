@@ -98,9 +98,12 @@ def _quien(
         and vinculo.telegram_user_id == telegram_user_id
     ):
         gastos = anotador._gastos_del_mensaje(db, mensaje.id)
-        if anotador.conductor_no_puede_tocar(db, vinculo, mensaje, gastos):
+        if not anotador.conductor_no_puede_tocar(db, vinculo, mensaje, gastos):
+            return _Actor(vinculo.conductor_nombre or "el conductor", contexto_conductor(vinculo), True), None
+        # Como conductor ya no puede (más de 48 h, viaje cerrado…), pero si ese mismo
+        # Telegram es dueño con permiso de eliminar, lo quita como dueño.
+        if _dueno(db, telegram_user_id, mensaje.empresa_id) is None:
             return None, Respuesta(textos.conductor_no_puede_deshacer(), alerta=True)
-        return _Actor(vinculo.conductor_nombre or "el conductor", contexto_conductor(vinculo), True), None
     usuario = _dueno(db, telegram_user_id, mensaje.empresa_id)
     if usuario is None:
         return None, Respuesta(textos.no_puede_deshacer(), alerta=True)
@@ -200,6 +203,17 @@ def atender(db: Session, cliente: Any, cb: Any) -> Respuesta:
             return negado
         servicio = ViaticosService(db, actor.ctx)
         quitados = anotador._gastos_del_mensaje(db, mensaje.id)
+        if not quitados:
+            # Alguien ya los borró en Lactis: no hay nada que quitar, y «Listo, lo quité»
+            # (con su nombre como quien deshizo) sería falso.
+            mensaje.resultado = RESULTADO_DESHECHO
+            mensaje.deshecho_en = anotador._ahora()
+            mensaje.deshecho_por = "Lactis"
+            mensaje.avisos_pendientes = False
+            db.commit()
+            mensaje.avisos = avisos.editar_entradas(cliente, mensaje, textos.marca_quitado_en_lactis)
+            db.commit()
+            return Respuesta(textos.ya_lo_quitaron_en_lactis())
         lista = [(g.concepto or "gasto", g.valor) for g in quitados]
         for gasto in quitados:
             servicio.eliminar_gasto(gasto.viaje_id, gasto.id)

@@ -531,7 +531,9 @@ def test_viaje_finalizado_hace_poco_pregunta_y_se_anota_en_viaticos():
     assert p.texto == textos.pregunta_viaje_reciente(9, "Tunja", AYER, HOY).texto
     assert valores(p) == [fin.id.hex, RESP_NO]
     d = decidir(responder(e, p, fin.id.hex))
-    assert anotado(d) == [("almuerzo", 15000, HOY, "comida")]
+    # Sin fecha escrita y mandado después del regreso: queda con el día del regreso, que
+    # sí es del viaje (con la del mensaje quedaba un gasto de después de volver).
+    assert anotado(d) == [("almuerzo", 15000, AYER, "comida")]
     assert d.viaje == fin
     no = decidir(responder(e, p, RESP_NO))
     assert isinstance(no, Reenviar) and no.motivo == MOTIVO_SIN_VIAJE
@@ -712,21 +714,16 @@ def test_otra_categoria_del_mismo_valor_no_es_duplicado():
     assert anotado(d) == [("Parqueadero", 8000, HOY, "parqueadero")]
 
 
-def test_la_fecha_del_mensaje_antes_de_la_salida_no_repite_el_boton():
-    """El gasto llegó el 1 dic y el viaje (creado después) salió el 3 dic: la fecha leída
-    es la del mensaje. Antes salían [Con fecha 1 dic] y [Con fecha 1 dic (la del mensaje)],
-    que anotan lo mismo; ahora el primero es la salida del viaje."""
+def test_la_salida_futura_no_es_un_boton():
+    """El viaje sale dentro de dos días: un botón con esa fecha lo rechazaría Lactis (una
+    fecha futura no se anota). Solo quedan la del mensaje y «No lo anote»."""
     salida = HOY + timedelta(days=2)
     v = viaje(salida=salida)
     e = entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=[v])
     p = pregunta(decidir(e), PREGUNTA_FECHA)
     etiquetas = [o.etiqueta for o in p.opciones]
-    assert etiquetas == [
-        textos.boton_con_fecha(salida, HOY), textos.boton_con_fecha_del_mensaje(HOY), "No lo anote",
-    ]
-    assert len(set(etiquetas)) == 3
-    assert valores(p) == [salida.isoformat(), RESP_HOY, RESP_NO]
-    assert anotado(decidir(responder(e, p, salida.isoformat()))) == [("almuerzo", 15000, salida, "comida")]
+    assert etiquetas == [textos.boton_con_fecha_del_mensaje(HOY), "No lo anote"]
+    assert valores(p) == [RESP_HOY, RESP_NO]
     assert anotado(decidir(responder(e, p, RESP_HOY))) == [("almuerzo", 15000, HOY, "comida")]
 
 

@@ -34,10 +34,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.logging_config import get_logger
-from app.modules.telegram import textos
+from app.modules.telegram import habla, textos
 from app.modules.telegram.cliente import TelegramError
 from app.modules.telegram.models import (
     AVISOS_CADA_GASTO,
+    CLASE_VOZ,
     TelegramMensaje,
     TelegramUpdate,
 )
@@ -197,6 +198,10 @@ def _entregar(
     ningún candado se tiene mientras se espera a Telegram."""
     db.commit()
     al_conductor = False
+    # La respuesta en voz: solo si lo que se contesta es una nota de voz (el origen, no
+    # el mensaje: un toque de botón sobre una pregunta de voz no se contesta en voz), y
+    # una sola por entrega (la primera respuesta al conductor).
+    hablar = getattr(origen, "clase", None) == CLASE_VOZ
     i = 0
     while True:
         fila = _releer(db, mensaje)
@@ -272,7 +277,17 @@ def _entregar(
                 _marcar_respondido(db, origen, fila)
             db.commit()
             return False
+        empresa_id, fila_vinculo = fila.empresa_id, fila.vinculo_id
         db.commit()
+        if (
+            hablar and message_id is not None and e.get("rol") == ROL_CONDUCTOR
+            and e.get("clave") in (CLAVE_CONFIRMACION, CLAVE_PREGUNTA, CLAVE_RESPUESTA)
+        ):
+            hablar = False
+            habla.responder_en_voz(
+                db, cliente, empresa_id=empresa_id, chat_id=e["chat_id"], texto=e["texto"],
+                vinculo_id=e.get("vinculo_id") or fila_vinculo,
+            )
         i += 1
 
 

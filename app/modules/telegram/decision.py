@@ -108,6 +108,7 @@ RESP_MISMO = "mismo"
 RESP_OTRO = "otro"
 RESP_HOY = "hoy"
 RESP_NINGUNO = "ninguno"
+RESP_VARIOS = "varios"  # «son recibos distintos» en una foto con varios valores
 
 # Sentido de un botón, para que U3 sepa a cuál equivale un «sí» o un «no» escrito.
 SENTIDO_SI = "si"
@@ -142,6 +143,7 @@ class GastoParaDecidir:
     concepto: str
     lugar: str | None = None
     fecha: date | None = None
+    forma_pago: str = "no_dice"  # la de ESTE gasto («y el ACPM quedó fiado»)
 
 
 @dataclass(frozen=True)
@@ -260,6 +262,9 @@ class EntradaDecision:
     n_pregunta: int = 0  # telegram_mensajes.n_pregunta antes de esta decisión (A5)
     topes: Topes = field(default_factory=Topes)
     empresa: str = ""  # nombre corto de la empresa (U1), para el fin de viaje
+    # En una continuación, la fecha del mensaje que se completó: un gasto sin fecha es de
+    # ese día, no del día de la respuesta (las 10 p. m. y la respuesta a la 1 a. m.).
+    fecha_gasto: date | None = None
 
 
 # --------------------------------------------------------------------------- salidas
@@ -341,6 +346,8 @@ class GastoAAnotar:
     concepto_leido: str  # el corto, para «Anotado: almuerzo $15.000» (U5)
     lugar: str | None = None
     valor_literal: str | None = None
+    # La cifra salió del recibo (no la escribió ni la dijo él): «Del recibo: total …».
+    del_recibo: bool = False
 
 
 @dataclass(frozen=True)
@@ -350,6 +357,9 @@ class Anotar:
     # Índices que el conductor pidió no anotar (respondió «no» o «es el mismo»).
     descartados: tuple[int, ...] = ()
     resultado: str = RESULTADO_ANOTADO
+    # Los gastos del mismo mensaje que quedaron fiados o los pagó otro: no se anotan, se
+    # le pasan al dueño (el resto del mensaje sí se anota).
+    fiados: tuple[GastoParaDecidir, ...] = ()
 
     @property
     def total(self) -> int:
@@ -412,6 +422,17 @@ def _fecha(valor: Any) -> date | None:
         return None
 
 
+def _fiados(lec: LecturaParaDecidir) -> set[int]:
+    """Los gastos que quedaron fiados o pagó otro. Si el modelo marcó la forma de pago de
+    algún gasto, manda la de cada gasto («almuerzo 15 mil y el ACPM quedó fiado»: solo el
+    ACPM); si no marcó ninguno, la del mensaje vale para todos."""
+    if any(g.forma_pago not in ("", "no_dice") for g in lec.gastos):
+        return {i for i, g in enumerate(lec.gastos) if g.forma_pago in FORMAS_QUE_SE_REENVIAN}
+    if lec.forma_pago in FORMAS_QUE_SE_REENVIAN:
+        return set(range(len(lec.gastos)))
+    return set()
+
+
 def _minus(valor: Any, por_defecto: str) -> str:
     texto = str(valor or "").strip().casefold()
     return texto or por_defecto
@@ -440,6 +461,7 @@ def lectura_desde(lectura: Any) -> LecturaParaDecidir:
                 concepto=" ".join(str(g.get("concepto") or "").split()),
                 lugar=" ".join(str(g.get("lugar") or "").split()) or None,
                 fecha=_fecha(g.get("fecha")),
+                forma_pago=_minus(g.get("forma_pago"), "no_dice"),
             )
         )
     return LecturaParaDecidir(
@@ -504,7 +526,9 @@ class _Motor:
         self.n = e.n_pregunta + 1
         self.valores: dict[int, int] = {}  # valor ya verificado de cada gasto
         self.confirmado_foto: set[int] = set()  # dijo «Sí, anotar» a lo leído del recibo
+        self.del_recibo: set[int] = set()  # la cifra que se anota salió del recibo
         self.descartados: dict[int, str] = {}  # gastos que pidió no anotar, con su motivo
+        self.fiados: set[int] = set()  # gastos fiados o que pagó otro (van al dueño)
 
     # -- preguntas ---------------------------------------------------------------------
     def preguntar(
@@ -546,7 +570,10 @@ class _Motor:
         paso = self.paso_tipo()
         if paso is not None:
             return paso
-        if lec.forma_pago in FORMAS_QUE_SE_REENVIAN:
+        self.fiados = _fiados(lec)
+        if (self.fiados and len(self.fiados) == len(lec.gastos)) or (
+            not lec.gastos and lec.forma_pago in FORMAS_QUE_SE_REENVIAN
+        ):
             return Reenviar(MOTIVO_FIADO_O_PAGO_OTRO, textos.fiado_o_pago_otro())
         paso = self.paso_reenviado()
         if paso is not None:
@@ -589,6 +616,10 @@ class _Motor:
     def paso_tipo(self) -> Decision | None:
         tipo = self.lectura.tipo
         if tipo == TIPO_GASTOS:
+            return None
+        if tipo in (TIPO_CONSULTA_SALDO, TIPO_OTRO) and any(g.valor_cop is not None for g in self.lectura.gastos):
+            # «Pagué el peaje de 12.500, ¿cuánto me queda?»: el gasto no se bota. Al anotarlo
+            # la confirmación ya trae lo que le queda (U5), así que también queda contestado.
             return None
         if tipo == TIPO_CONSULTA_SALDO:
             return Responder(None, consulta=CONSULTA_SALDO)
@@ -636,19 +667,28 @@ class _Motor:
             return self.preguntar(PREGUNTA_FALTA_DATO, textos.pregunta_falta_gasto(), "gasto")
         if lec.falta == FALTA_VARIOS:
             return self.preguntar(PREGUNTA_FALTA_DATO, textos.pregunta_valores_confusos(), "varios")
-        for i, g in enumerate(gastos):
-            if not g.concepto or (lec.falta == FALTA_QUE_FUE and i == 0):
-                # Si el modelo dice que falta en qué fue, se le cree aunque haya escrito
-                # algo: preguntar cuesta un toque y anotar mal cuesta plata.
-                valor = g.valor_cop if g.valor_cop is not None else self.respuesta_valor(i)
-                texto = textos.pregunta_falta_que_fue(valor) if valor else textos.pregunta_falta_gasto()
-                return self.preguntar(PREGUNTA_FALTA_DATO, texto, "que_fue")
-        for i, g in enumerate(gastos):
+        propios = [i for i in range(len(gastos)) if i not in self.fiados]
+        sin_concepto = [i for i in propios if not gastos[i].concepto]
+        if not sin_concepto and lec.falta == FALTA_QUE_FUE:
+            # Si el modelo dice que falta en qué fue, se le cree aunque haya escrito algo:
+            # preguntar cuesta un toque y anotar mal cuesta plata. Con varios gastos que
+            # tienen nombre no se sabe de cuál habla: se pregunta sin nombrar una cifra.
+            if len(propios) > 1:
+                return self.preguntar(PREGUNTA_FALTA_DATO, textos.pregunta_falta_gasto(), "que_fue")
+            sin_concepto = propios[:1]
+        if sin_concepto:
+            i = sin_concepto[0]
+            g = gastos[i]
+            valor = g.valor_cop if g.valor_cop is not None else self.respuesta_valor(i)
+            texto = textos.pregunta_falta_que_fue(valor) if valor else textos.pregunta_falta_gasto()
+            return self.preguntar(PREGUNTA_FALTA_DATO, texto, "que_fue")
+        for i in propios:
+            g = gastos[i]
             # Con «ilegible» ningún valor del recibo es confiable: se pide cada uno.
             sin_valor = g.valor_cop is None or lec.falta == FALTA_ILEGIBLE
             if sin_valor and self.respuesta_valor(i) is None:
                 if lec.falta == FALTA_ILEGIBLE:
-                    if len(gastos) == 1:
+                    if len(propios) == 1:
                         return self.falta_valor(i, textos.pregunta_ilegible())
                     # Con varios gastos una cifra suelta no dice de cuál es.
                     return self.preguntar(PREGUNTA_FALTA_DATO, textos.pregunta_ilegible(), "ilegible")
@@ -659,31 +699,71 @@ class _Motor:
     def paso_foto_varios(
         self, gastos: list[GastoParaDecidir]
     ) -> tuple[dict[int, GastoParaDecidir], Decision | None]:
-        """Una foto es UN gasto (A3): si el modelo vio varios, se pregunta cuál es el total.
-        Con la respuesta queda un solo gasto con ese valor, ya confirmado por él."""
-        por_indice = dict(enumerate(gastos))
-        if not (self.e.fuente.tiene_imagen and len(gastos) > 1):
+        """Una foto es UN gasto (A3): si el modelo vio varios valores EN LA FOTO, se pregunta
+        cuál es el total. Con la respuesta queda un solo gasto con ese valor, ya confirmado.
+
+        - Los gastos cuyo valor está completo en lo escrito (este mensaje o el anterior) no
+          son valores de la foto: siempre siguen («180 mil y aparte peaje 12.500» como
+          continuación de una foto; «almuerzo 15 mil y peaje» + la foto del peaje).
+        - Si los valores de la foto son de gastos de distinta categoría (un peaje y un
+          almuerzo), pueden ser recibos distintos: la pregunta trae [Son recibos distintos]."""
+        por_indice = {k: g for k, g in enumerate(gastos) if k not in self.fiados}
+        if not (self.e.fuente.tiene_imagen and len(por_indice) > 1):
             return por_indice, None
+        tramos: list[Any] = []
+        for texto in self.e.fuente.textos_escritos():
+            tramos.extend(montos.montos_en_texto(texto))
+        par = montos.emparejar([(g.valor_cop, g.valor_literal) for g in gastos], tramos)
+        escritos = {
+            k for k, t in enumerate(par.tramos)
+            if t is not None and t.valor is not None and k not in par.confusos
+        }
+        de_foto = [k for k in por_indice if k not in escritos]
+        # Un valor escrito de la MISMA clase que uno de la foto puede ser el pie del mismo
+        # recibo («almuerzo 15 mil» y la foto con subtotal $13.000): entra en la pregunta.
+        clases = {gastos[k].categoria for k in de_foto}
+        grupo = sorted(de_foto + [
+            k for k in escritos
+            if k in por_indice and (not gastos[k].categoria or gastos[k].categoria in clases)
+        ])
+        if not de_foto or len(grupo) <= 1:
+            return por_indice, None
+        de_foto = grupo
+        quedan = {k: g for k, g in por_indice.items() if k not in grupo}
+
         total = self.resp.get("total")
+        if total == RESP_VARIOS:
+            return por_indice, None
         if _es_cifra(total) and 0 < int(total) <= VALOR_MAXIMO:
             valor = int(total)
-            i = next((k for k, g in por_indice.items() if g.valor_cop == valor), 0)
+            i = next((k for k in de_foto if gastos[k].valor_cop == valor), de_foto[0])
             self.valores[i] = valor
-            return {i: por_indice[i]}, None
+            if gastos[i].valor_cop == valor:
+                self.del_recibo.add(i)
+            quedan[i] = por_indice[i]
+            return dict(sorted(quedan.items())), None
         if total == RESP_NINGUNO:
             # Ninguno de los valores que vi es el total: que lo escriba.
-            valor = self.respuesta_valor(0)
+            i = de_foto[0]
+            valor = self.respuesta_valor(i)
             if valor is None:
-                return {}, self.falta_valor(0, textos.pregunta_ilegible())
-            self.valores[0] = valor
-            return {0: por_indice[0]}, None
+                return {}, self.falta_valor(i, textos.pregunta_ilegible())
+            self.valores[i] = valor
+            quedan[i] = por_indice[i]
+            return dict(sorted(quedan.items())), None
         vistos: list[int] = []
-        for g in gastos:
-            if g.valor_cop is not None and 0 < g.valor_cop <= VALOR_MAXIMO and g.valor_cop not in vistos:
-                vistos.append(g.valor_cop)
+        for k in de_foto:
+            v = gastos[k].valor_cop
+            if v is not None and 0 < v <= VALOR_MAXIMO and v not in vistos:
+                vistos.append(v)
         vistos = vistos[:MAX_BOTONES_VALOR]
-        ptxt = textos.pregunta_valor_cual(vistos, MAX_BOTONES_VALOR)
-        valores = [(str(v), SENTIDO_NEUTRO, ()) for v in vistos] + [(RESP_NINGUNO, SENTIDO_NO, ())]
+        categorias = {gastos[k].categoria for k in de_foto if gastos[k].categoria}
+        distintos = len(categorias) > 1
+        ptxt = textos.pregunta_valor_cual(vistos, MAX_BOTONES_VALOR, distintos)
+        valores = [(str(v), SENTIDO_NEUTRO, ()) for v in vistos]
+        if distintos:
+            valores.append((RESP_VARIOS, SENTIDO_NEUTRO, ("distintos",)))
+        valores.append((RESP_NINGUNO, SENTIDO_NO, ()))
         return {}, self.preguntar_txt(PREGUNTA_VALOR_CUAL, ptxt, "total", valores, acepta_cifra=True)
 
     # 7. montos (A2, A3, U11) -----------------------------------------------------------------
@@ -764,7 +844,7 @@ class _Motor:
         """El valor salió del recibo y no de lo escrito (§2.2 regla 3 y A3). `libres` son
         los tramos escritos que no respaldaron a ningún gasto (el pie de la foto)."""
         v = int(g.valor_cop or 0)
-        if g.valor_literal is None or montos.monto(g.valor_literal) != v or not 0 < v <= VALOR_MAXIMO:
+        if g.valor_literal is None or montos.monto_de_recibo(g.valor_literal) != v or not 0 < v <= VALOR_MAXIMO:
             # El literal no da la cifra que dijo el modelo: el recibo no se leyó bien.
             return self.falta_valor(i, textos.pregunta_ilegible())
         if v < 1000:
@@ -773,6 +853,8 @@ class _Motor:
         cual = self.resp.get(f"cual:{i}")
         if _es_cifra(cual) and 0 < int(cual) <= VALOR_MAXIMO:
             self.valores[i] = int(cual)
+            if int(cual) == v:
+                self.del_recibo.add(i)
             return None
         if cual == RESP_NINGUNO:
             return self.falta_valor(i, textos.pregunta_valor_en_numeros(g.concepto))
@@ -793,6 +875,7 @@ class _Motor:
                 )
             self.confirmado_foto.add(i)
         self.valores[i] = v
+        self.del_recibo.add(i)
         return None
 
     # 8. voz (U14) ---------------------------------------------------------------------------
@@ -893,7 +976,7 @@ class _Motor:
 
     # 10. fecha ----------------------------------------------------------------------------------
     def fecha_leida(self, g: GastoParaDecidir) -> date:
-        return g.fecha or self.e.fecha_mensaje
+        return g.fecha or self.e.fecha_gasto or self.e.fecha_mensaje
 
     def paso_fechas(
         self, gastos: dict[int, GastoParaDecidir], viaje: ViajeCandidato
@@ -902,8 +985,14 @@ class _Motor:
         futura, de antes de la salida (con un día de gracia) o de hace más de una semana."""
         hoy = self.e.fecha_mensaje
         fechas: dict[int, date] = {}
+        # Un viaje que ya regresó: lo que se gastó en él no puede ser de después.
+        regreso = viaje.fecha_regreso if viaje.estado == ESTADO_VIAJE_FINALIZADO else None
         for i, g in gastos.items():
             f = self.fecha_leida(g)
+            if g.fecha is None and regreso is not None and f > regreso:
+                # No dijo la fecha y lo manda después del regreso (A1: «se me olvidó
+                # mandarlo»): el último día del viaje. La confirmación muestra la fecha.
+                f = regreso
             r = self.resp.get(f"fecha:{i}")
             if r == RESP_NO:
                 self.descartados[i] = MOTIVO_RESPONDIO_NO
@@ -912,23 +1001,29 @@ class _Motor:
                 fechas[i] = hoy
                 continue
             elegida = _fecha(r)
-            if elegida is not None and (elegida <= hoy or elegida == viaje.fecha_salida):
+            if elegida is not None and elegida <= hoy:
+                # Una fecha futura nunca se acepta: Lactis la rechaza (es plata que ya se movió).
                 fechas[i] = elegida
                 continue
             rara = (
                 f > hoy
                 or f < viaje.fecha_salida - timedelta(days=1)
                 or f < hoy - timedelta(days=DIAS_FECHA_VIEJA)
+                or (regreso is not None and f > regreso)
             )
             if not rara:
                 fechas[i] = f
                 continue
-            ptxt = textos.pregunta_fecha(g.concepto, f, hoy, viaje.fecha_salida, DIAS_FECHA_VIEJA)
+            ptxt = textos.pregunta_fecha(g.concepto, f, hoy, viaje.fecha_salida, DIAS_FECHA_VIEJA, regreso)
             valores = [(RESP_HOY, SENTIDO_NEUTRO, ("hoy",)), (RESP_NO, SENTIDO_NO, ())]
-            if f == hoy:
+            if regreso is not None and f > regreso:
+                valores.insert(0, (regreso.isoformat(), SENTIDO_NEUTRO, ()))
+            elif f == hoy:
                 # La fecha leída ES la del mensaje (llegó antes de que se creara el viaje):
-                # un botón con ella repetiría el de «la del mensaje». Se ofrece la salida.
-                valores.insert(0, (viaje.fecha_salida.isoformat(), SENTIDO_NEUTRO, ()))
+                # un botón con ella repetiría el de «la del mensaje». Se ofrece la salida,
+                # solo si ya pasó (textos.pregunta_fecha hace lo mismo con los botones).
+                if viaje.fecha_salida <= hoy:
+                    valores.insert(0, (viaje.fecha_salida.isoformat(), SENTIDO_NEUTRO, ()))
             elif f < hoy:  # el botón de esa fecha solo existe si no es futura
                 valores.insert(0, (f.isoformat(), SENTIDO_NEUTRO, ()))
             return fechas, self.preguntar_txt(PREGUNTA_FECHA, ptxt, f"fecha:{i}", valores, viaje=viaje)
@@ -1023,17 +1118,22 @@ class _Motor:
                 concepto_leido=g.concepto,
                 lugar=g.lugar,
                 valor_literal=g.valor_literal,
+                del_recibo=i in self.del_recibo,
             )
             for i, g in gastos.items()
             if i not in self.descartados
         )
+        fiados = tuple(self.lectura.gastos[i] for i in sorted(self.fiados))
+        if not quedan and fiados:
+            # Lo propio lo descartó él: queda solo lo fiado, que va al dueño.
+            return Reenviar(MOTIVO_FIADO_O_PAGO_OTRO, textos.fiado_o_pago_otro())
         if not quedan:
             if all(m == MOTIVO_ERA_EL_MISMO for m in self.descartados.values()):
                 return Responder(
                     textos.no_lo_anote_otra_vez(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_ERA_EL_MISMO
                 )
             return Responder(textos.no_lo_anote(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_RESPONDIO_NO)
-        return Anotar(viaje, quedan, tuple(sorted(self.descartados)))
+        return Anotar(viaje, quedan, tuple(sorted(self.descartados)), fiados=fiados)
 
 
 def decidir(entrada: EntradaDecision) -> Decision:
@@ -1069,6 +1169,9 @@ def registrar_respuesta(respuestas: Mapping[str, str] | None, pregunta: Pregunta
 
 PALABRAS_SI = frozenset({"si", "sii", "sip", "ok", "okay", "oki", "dale", "listo", "eso", "correcto", "ese", "claro"})
 PALABRAS_NO = frozenset({"no", "nop", "nada", "ninguno", "ninguna"})
+# Una negación junto a la palabra de un botón la vuelve al revés: «no es el mismo»,
+# «no es el 12». Tomar el botón nombrado haría lo contrario de lo que dijo.
+_NEGACIONES = frozenset({"no", "nop", "ni", "nunca", "tampoco"})
 # Palabras que no cambian el sentido: «el de Bogotá», «viaje #12», «sí señor».
 _RELLENO = frozenset(
     {"el", "la", "los", "las", "de", "del", "a", "al", "en", "para", "viaje", "numero", "nro",
@@ -1084,6 +1187,11 @@ _RELLENO_CIFRA = frozenset(
      "unos", "unas", "mas", "o", "me", "cobraron", "cobro", "pague", "costo", "costaron",
      "salio", "salieron", "vale", "valio", "si", "no"}
 )
+
+
+def palabras_de(texto: str | None) -> list[str]:
+    """Las palabras con sentido de un texto corto, normalizadas (sin tildes, «#» ni relleno)."""
+    return _palabras_de(texto)
 
 
 def _palabras_de(texto: str | None) -> list[str]:
@@ -1172,6 +1280,8 @@ def interpretar_respuesta_escrita(
             if partes and all(p in conjunto for p in partes):
                 elegidas.append(o)
                 break
+    if elegidas and conjunto & _NEGACIONES:
+        return None  # «no es el mismo»: que toque el botón, no se adivina
     if len(elegidas) == 1:
         return elegidas[0]
     if len(elegidas) > 1:

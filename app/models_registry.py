@@ -47,6 +47,7 @@ from app.modules.suscripcion.models import (  # noqa: F401
     PagoSuscripcion,
 )
 from app.modules.telegram.models import (  # noqa: F401
+    HablaConsumo,
     IaConsumo,
     TelegramAvisoViaje,
     TelegramCodigo,

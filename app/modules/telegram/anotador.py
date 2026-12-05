@@ -70,10 +70,15 @@ from app.modules.telegram.decision import (
     Topes,
     ViajeCandidato,
     decidir,
+    palabras_de,
+    palabras_fuera_de_cifras,
     registrar_respuesta,
 )
 from app.modules.telegram.models import (
     AVISO_VIAJE_FIN_DEL_CONDUCTOR,
+    BAJA_REEMPLAZADO,
+    CLASE_DOCUMENTO,
+    CLASE_FOTO,
     CLASE_TEXTO,
     MOTIVO_ERA_EL_MISMO,
     MOTIVO_REGLA_SERVICIO,
@@ -90,6 +95,7 @@ from app.modules.telegram.models import (
     RESULTADO_REENVIADO,
     RESULTADO_RESPONDIDO,
     VINCULO_ACTIVO,
+    VINCULO_CONDUCTOR,
     VINCULO_USUARIO,
     TelegramAvisoViaje,
     TelegramMensaje,
@@ -371,6 +377,7 @@ def _decidir(db: Session, caso: Caso, *, reenviado: bool | None = None) -> Decis
             n_pregunta=mensaje.n_pregunta or 0,
             topes=Topes.desde_settings(),
             empresa=caso.empresa,
+            fecha_gasto=_fecha_colombia(caso.anterior.fecha_mensaje) if caso.anterior is not None else None,
         )
     )
 
@@ -450,10 +457,17 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
     # o no es el suyo (lo escogió el dueño con [Anotar en #12]).
     propios = [v.id for v in viajes_en_curso_de(db, vinculo)]
     nombrar = viaje.estado != ESTADO_VIAJE_EN_CURSO or propios != [viaje.id]
+    clase = mensaje.clase
+    if clase in (CLASE_FOTO, CLASE_DOCUMENTO) and not any(g.del_recibo for g in decision.gastos):
+        # La cifra la escribió él (el recibo no se leía): «Del recibo: total …» sería falso.
+        clase = CLASE_TEXTO
     confirmacion = textos.confirmacion_anotado(
-        gastos_txt, saldo, caso.empresa, caso.fecha_mensaje, mensaje.clase,
+        gastos_txt, saldo, caso.empresa, caso.fecha_mensaje, clase,
         viaje_numero=viaje.numero if nombrar else None, foto_no_guardada=foto_no_guardada,
     )
+    fiados = [(f.concepto, f.valor_cop) for f in decision.fiados]
+    if fiados:
+        confirmacion += "\n" + textos.fiados_aparte(fiados)
     aviso = textos.aviso_dueno_anotado(
         vinculo.conductor_nombre, viaje.numero, gastos_txt, saldo, caso.fecha_mensaje,
         mensaje.clase, mensaje.texto, mensaje.transcripcion,
@@ -477,6 +491,16 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
             ),
         ],
     )
+    if fiados:
+        # Lo fiado del mismo mensaje lo tiene que anotar el dueño: aviso con sonido (U4).
+        fiado = textos.aviso_dueno_fiados_aparte(
+            vinculo.conductor_nombre, fiados, mensaje.clase, mensaje.texto, mensaje.transcripcion
+        )
+        avisos.agregar(
+            mensaje,
+            avisos.avisos_de_accion(db, vinculo.empresa_id, fiado, excluir_telegram_user_id=vinculo.telegram_user_id),
+        )
+        avisos.notificar_usuarios(db, vinculo.empresa_id, fiado, f"tg:{mensaje.id}:fiado", autor_id=vinculo.id)
 
 
 def _cerrar_guardados_de_la_misma_foto(db: Session, caso: Caso) -> None:
@@ -783,6 +807,14 @@ def _continuacion(db: Session, entrante: Any, lectura: dict) -> TelegramMensaje 
     anterior = db.get(TelegramMensaje, entrante.anterior_id)
     if anterior is None or anterior.resultado != RESULTADO_PREGUNTA or anterior.vinculo_id != entrante.vinculo_id:
         return None
+    # La continuación REEMPLAZA al anterior: la lectura tiene que traer sus gastos y los
+    # nuevos juntos. Si trae menos gastos de los que tenía el anterior (un reply con otro
+    # gasto aparte, «el parqueadero fue 8 mil», leído sin juntar), tomarla como
+    # continuación borraba en silencio el almuerzo del anterior: se lee como mensaje nuevo
+    # y la pregunta del anterior sigue abierta.
+    previos = len((anterior.lectura or {}).get("gastos") or [])
+    if len(lectura.get("gastos") or []) < previos:
+        return None
     return anterior
 
 
@@ -839,6 +871,18 @@ def _por_la_misma_foto(db: Session, caso: Caso, decision: Decision) -> Decision:
             [(g.concepto or "gasto", g.valor) for g in gastos],
         )
         return Responder(texto, resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_ERA_EL_MISMO)
+    if not (otra.pregunta or {}).get("opciones") and otra.vinculo_id == caso.vinculo.id:
+        # La otra espera una respuesta ESCRITA (no se leía el total, no se sabía en qué
+        # fue): mandar la misma foto otra vez, con el dato, es contestarla. Pedirle que
+        # «toque un botón» que no existe lo dejaba sin salida. La otra queda reemplazada.
+        otra = _tomar_mensaje(db, otra.id)
+        if otra is not None and otra.resultado == RESULTADO_PREGUNTA:
+            otra.resultado = RESULTADO_REEMPLAZADO
+            if caso.mensaje.continua_de_id is None:
+                caso.mensaje.continua_de_id = otra.id
+            if caso.vinculo.pregunta_pendiente_id == otra.id:
+                caso.vinculo.pregunta_pendiente_id = None
+        return decision
     caso.mensaje.resultado = RESULTADO_NO_ANOTADO
     caso.mensaje.motivo = MOTIVO_ERA_EL_MISMO
     avisos.agregar(
@@ -1140,6 +1184,13 @@ def conductor_no_puede_tocar(
     return any(_utc(c) > anotado_en for c in creados if c is not None)
 
 
+_PALABRAS_DE_CORRECCION = frozenset(
+    {"perdon", "corrijo", "corrige", "corregir", "cambie", "cambia", "cambiar", "mejor", "error",
+     "equivoque", "sino", "era", "es", "fue", "no", "si", "ese", "eso", "ahi", "mal", "bien",
+     "realidad", "verdad", "jefe", "patron", "y", "que"}
+)
+
+
 def atender_cambio_de_valor(db: Session, cliente: Any, entrante: Any, vinculo: TelegramVinculo) -> bool:
     """U6: reply a una confirmación con UN valor nuevo («eran 32 mil»), cuando ese
     mensaje anotó un solo gasto: «¿Cambio almuerzo $23.000 por $32.000?» [Sí, cambiar]
@@ -1166,6 +1217,16 @@ def atender_cambio_de_valor(db: Session, cliente: Any, entrante: Any, vinculo: T
     else:
         return False
     if nuevo is None or not 1000 <= nuevo <= VALOR_MAXIMO or Decimal(nuevo) == gastos[0].valor:
+        return False
+    # «peaje 32 mil» como reply a «Anotado: almuerzo $23.000» es un gasto NUEVO, no el
+    # valor corregido del almuerzo: una palabra que no es del gasto anotado ni de una
+    # corrección («eran», «perdón», «no») dice que habla de otra cosa.
+    propias = set(palabras_de(_concepto_corto(objetivo, gastos[0]))) | set(palabras_de(gastos[0].concepto))
+    otras = [
+        p for p in palabras_fuera_de_cifras(entrante.texto)
+        if p.strip("¿?¡!.,;:") not in propias and p.strip("¿?¡!.,;:") not in _PALABRAS_DE_CORRECCION
+    ]
+    if otras:
         return False
     if conductor_no_puede_tocar(db, vinculo, objetivo, gastos):
         procesador.contestar(db, cliente, entrante, textos.conductor_no_puede_cambiar(), responder=True)
@@ -1281,6 +1342,25 @@ def _resolver_cambio(
 
 
 # ============================================== U0: el dueño escoge el viaje
+def _vinculo_vigente_del_conductor(db: Session, vinculo_id: uuid.UUID) -> uuid.UUID:
+    """El vínculo con que se anota un gasto guardado. Si el del mensaje se dio de baja
+    porque el MISMO conductor vinculó otro Telegram (BAJA_REEMPLAZADO), el gasto sigue
+    siendo suyo: se usa su vínculo nuevo. Antes el botón del dueño decía «Eso ya quedó
+    resuelto» y el gasto quedaba sin anotar para siempre."""
+    vinculo = db.get(TelegramVinculo, vinculo_id)
+    if vinculo is None or vinculo.deleted_at is None or vinculo.motivo_baja != BAJA_REEMPLAZADO:
+        return vinculo_id
+    nuevo = db.scalars(
+        select(TelegramVinculo.id).where(
+            TelegramVinculo.tipo == VINCULO_CONDUCTOR,
+            TelegramVinculo.empresa_id == vinculo.empresa_id,
+            TelegramVinculo.conductor_clave == vinculo.conductor_clave,
+            TelegramVinculo.deleted_at.is_(None),
+        )
+    ).first()
+    return nuevo or vinculo_id
+
+
 def anotar_en_viaje_por_dueno(db: Session, cliente: Any, cb: Any) -> Resultado:
     """[Anotar en #12 a Bogotá] del reenvío sin viaje (U0): el dueño (con permiso de
     crear o editar en transporte) dice en qué viaje va. Se decide con las mismas reglas,
@@ -1313,7 +1393,7 @@ def anotar_en_viaje_por_dueno(db: Session, cliente: Any, cb: Any) -> Resultado:
     if bot_bloqueado(db, previo.empresa_id):
         return Resultado(textos.no_puedo_anotar_ahora(), alerta=True)
     archivo, archivo_tipo = _archivo_de(cliente, previo.archivo_file_id)
-    vinculo_id = previo.vinculo_id
+    vinculo_id = _vinculo_vigente_del_conductor(db, previo.vinculo_id)
     db.commit()
 
     caso = None

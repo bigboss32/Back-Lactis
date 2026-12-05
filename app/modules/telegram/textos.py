@@ -91,6 +91,7 @@ BOTON_SI = "Sí"
 BOTON_NO = "No"
 BOTON_SI_ANOTAR = "Sí, anotar"
 BOTON_NINGUNO = "Ninguno"
+BOTON_RECIBOS_DISTINTOS = "Son recibos distintos"
 BOTON_NO_ERA_OTRO_VALOR = "No, era otro valor"
 BOTON_SI_DE_ESE_VIAJE = "Sí, de ese viaje"
 BOTON_NO_ES_DE_OTRO_VIAJE = "No, es de otro viaje"
@@ -756,9 +757,12 @@ def tipo_no_soportado() -> str:
     return "Solo entiendo texto, fotos o PDF de recibos y notas de voz."
 
 
-def mensaje_editado() -> str:
-    """A un mensaje editado (A14): no se anota."""
-    return "No tomo los mensajes editados. Si quedó mal, toque Deshacer y mándemelo otra vez."
+def mensaje_editado(anotado: bool = False) -> str:
+    """A un mensaje editado (A14): no se anota. «Toque Deshacer» solo si de ese mensaje
+    quedó algo anotado: si no, no hay nada que deshacer."""
+    if anotado:
+        return "No tomo los mensajes editados. Si quedó mal, toque Deshacer y mándemelo otra vez."
+    return "No tomo los mensajes editados. Mándemelo otra vez como un mensaje nuevo."
 
 
 def foto_repetida(fecha: date, referencia: date, gastos: Sequence[tuple[str, Plata]]) -> str:
@@ -844,6 +848,36 @@ def fiado_o_pago_otro() -> str:
         "Lo que queda fiado o lo que paga otra persona lo anota el dueño en Lactis. Ya le "
         "mandé su mensaje."
     )
+
+
+def _lista_fiados(fiados: Sequence[tuple[str, Plata | None]]) -> str:
+    partes = [f"{c or 'gasto'} {pesos(v)}" if v else (c or "gasto") for c, v in fiados]
+    return ", ".join(partes)
+
+
+def fiados_aparte(fiados: Sequence[tuple[str, Plata | None]]) -> str:
+    """Debajo de la confirmación cuando el mismo mensaje traía algo fiado o que pagó otro:
+    eso no se anotó, se le pasó al dueño."""
+    return (
+        f"No anoté {_lista_fiados(fiados)}: quedó fiado o lo pagó otra persona. Eso lo "
+        "anota el dueño en Lactis; ya le mandé su mensaje."
+    )
+
+
+def aviso_dueno_fiados_aparte(
+    conductor: str,
+    fiados: Sequence[tuple[str, Plata | None]],
+    clase: str,
+    texto: str | None,
+    transcripcion: str | None = None,
+) -> str:
+    """Al dueño, con sonido: lo demás del mensaje quedó anotado, pero esto no."""
+    return "\n".join([
+        f"{PIDE_ACCION} {conductor} mandó esto:",
+        fuente_desc(clase, texto, transcripcion),
+        f"Lo demás quedó anotado, pero esto no: {_lista_fiados(fiados)}. Dice que quedó fiado "
+        "o que lo pagó otra persona: anótelo en Lactis si corresponde.",
+    ])
 
 
 def no_es_de_sus_viajes(cuantos: int) -> str:
@@ -1124,6 +1158,16 @@ def ya_estaba_deshecho() -> str:
     return "Ya estaba deshecho."
 
 
+def ya_lo_quitaron_en_lactis() -> str:
+    """[Deshacer] de un gasto que alguien ya borró en Lactis: «Listo, lo quité» sería falso."""
+    return "Ese gasto ya lo habían quitado en Lactis."
+
+
+def marca_quitado_en_lactis(texto: str) -> str:
+    """La confirmación o el aviso de un gasto que se borró en Lactis, sin botones."""
+    return f"{texto}\n\nQUITADO en Lactis"
+
+
 def no_se_pudo_deshacer(mensaje: str) -> str:
     """Alerta cuando el servicio no deja borrar (viaje finalizado, etc.)."""
     return f"No se pudo deshacer: {_sin_punto_final(mensaje)}."
@@ -1216,9 +1260,14 @@ def pregunta_valor_recibo_o_texto(valor_recibo: Plata, valor_escrito: Plata) -> 
     )
 
 
-def pregunta_valor_cual(valores: Sequence[Plata], maximo: int = 4) -> PreguntaTxt:
-    """Foto o PDF en el que la IA vio varios valores (A3): un botón por valor (máx. 4)
-    y [Ninguno]."""
+def pregunta_valor_cual(valores: Sequence[Plata], maximo: int = 4, distintos: bool = False) -> PreguntaTxt:
+    """Foto o PDF en el que la IA vio varios valores (A3): un botón por valor (máx. 4),
+    [Son recibos distintos] si los valores son de gastos de distinta clase, y [Ninguno]."""
+    if distintos:
+        return PreguntaTxt(
+            "Vi varios valores en la foto. ¿Cuál es el total, o son recibos distintos?",
+            tuple(pesos(v) for v in list(valores)[:maximo]) + (BOTON_RECIBOS_DISTINTOS, BOTON_NINGUNO),
+        )
     return PreguntaTxt(
         "Vi varios valores en el recibo. ¿Cuál es el total?",
         tuple(pesos(v) for v in list(valores)[:maximo]) + (BOTON_NINGUNO,),
@@ -1312,6 +1361,7 @@ def pregunta_fecha(
     fecha_mensaje: date | None,
     fecha_salida: Any = _SIN_DATO,
     dias_maximo: int = 7,
+    fecha_regreso: date | None = None,
 ) -> PreguntaTxt:
     """La fecha leída no cuadra (2.6, paso 7). Se dice POR QUÉ no cuadra, y el botón de
     esa fecha solo aparece si no es futura (un gasto de mañana no se anota).
@@ -1336,13 +1386,20 @@ def pregunta_fecha(
         razon = f" (el viaje salió el {fecha_corta(fecha_salida, fecha_mensaje)})"
     elif fecha < fecha_mensaje - timedelta(days=dias_maximo):
         razon = f" (es de hace más de {dias_maximo} días)"
+    elif fecha_regreso is not None and fecha > fecha_regreso:
+        razon = f" (el viaje regresó el {fecha_corta(fecha_regreso, fecha_mensaje)})"
     else:
         razon = ""
     opciones: list[str] = []
-    if fecha == fecha_mensaje and fecha_salida is not None:
+    if fecha_regreso is not None and fecha > fecha_regreso:
+        # Después del regreso: se ofrece el día del regreso, que sí es del viaje.
+        opciones.append(boton_con_fecha(fecha_regreso, fecha_mensaje))
+    elif fecha == fecha_mensaje and fecha_salida is not None:
         # La fecha leída es la del mensaje (el gasto llegó antes de que se creara el
-        # viaje): su botón sería el mismo de «la del mensaje». Se ofrece la salida.
-        opciones.append(boton_con_fecha(fecha_salida, fecha_mensaje))
+        # viaje): su botón sería el mismo de «la del mensaje». Se ofrece la salida, pero
+        # solo si ya pasó: un gasto con fecha futura no se puede anotar.
+        if fecha_salida <= fecha_mensaje:
+            opciones.append(boton_con_fecha(fecha_salida, fecha_mensaje))
     elif fecha <= fecha_mensaje:
         opciones.append(boton_con_fecha(fecha, fecha_mensaje))
     opciones += [boton_con_fecha_del_mensaje(fecha_mensaje), BOTON_NO_LO_ANOTE]

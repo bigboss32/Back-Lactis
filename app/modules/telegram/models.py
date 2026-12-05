@@ -93,6 +93,7 @@ MAX_INTENTOS_UPDATE = 3
 
 UPDATE_TIPO_MENSAJE = "mensaje"
 UPDATE_TIPO_CALLBACK = "callback"
+UPDATE_TIPO_EDITADO = "editado"  # edited_message: no cuenta para la ráfaga
 UPDATE_TIPO_OTRO = "otro"
 
 # ------------------------------------------------------------------ mensajes
@@ -137,6 +138,7 @@ MOTIVO_SIN_GASTO = "sin_gasto"  # el mensaje no traía ningún gasto
 MOTIVO_DEMASIADOS_GASTOS = "demasiados_gastos"
 MOTIVO_VIAJE_ANULADO = "viaje_anulado"
 MOTIVO_TOPE_IA = "tope_ia"  # se llegó al tope de lecturas del día
+MOTIVO_TOPE_VOZ = "tope_voz"  # se llegó al tope de minutos de voz del día (aviso aparte)
 MOTIVO_SIN_IA = "sin_ia"  # la IA (o la voz) no está configurada
 MOTIVO_SUSCRIPCION = "suscripcion"  # la suscripción de la empresa está bloqueada
 MOTIVO_ARCHIVO_NO_SOPORTADO = "archivo_no_soportado"
@@ -418,6 +420,19 @@ class IaConsumo(Base):
     segundos_voz: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+
+
+class HablaConsumo(Base):
+    """Caracteres de respuestas en voz (ElevenLabs) de una empresa en un día (hora
+    Colombia). Mismo patrón que `IaConsumo`: se suman con un UPDATE atómico ANTES de
+    pedir la voz, con el tope en el WHERE, y se devuelven si la voz no se hizo."""
+
+    __tablename__ = "habla_consumo"
+    __table_args__ = (PrimaryKeyConstraint("empresa_id", "dia", name="pk_habla_consumo"),)
+
+    empresa_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("empresas.id"))
+    dia: Mapped[date] = mapped_column(Date)
+    caracteres: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
 
 class TelegramAvisoViaje(Base):

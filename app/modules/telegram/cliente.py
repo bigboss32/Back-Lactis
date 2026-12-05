@@ -23,6 +23,7 @@ pruebas propias del cliente usen `httpx.MockTransport` sin red.
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
@@ -191,11 +192,30 @@ class TelegramClient:
         self._http.close()
 
     # ------------------------------------------------------------------ base
-    def _llamar(self, metodo: str, datos: dict[str, Any] | None = None, *, reintento: bool = True) -> Any:
+    def _llamar(
+        self,
+        metodo: str,
+        datos: dict[str, Any] | None = None,
+        *,
+        reintento: bool = True,
+        archivos: dict[str, tuple[str, bytes, str]] | None = None,
+    ) -> Any:
         """POST a un método y devuelve `result`. Un 429 corto se espera y se
-        reintenta una sola vez; cualquier otra falla es `TelegramError`."""
+        reintenta una sola vez; cualquier otra falla es `TelegramError`.
+
+        Con `archivos` va como multipart (sendVoice): los campos que no son texto
+        (reply_parameters) se mandan en JSON, como pide la Bot API."""
         try:
-            respuesta = self._http.post(f"/bot{self._token}/{metodo}", json=datos or {})
+            if archivos:
+                campos = {
+                    k: v if isinstance(v, str) else json.dumps(v)
+                    for k, v in (datos or {}).items()
+                }
+                respuesta = self._http.post(
+                    f"/bot{self._token}/{metodo}", data=campos, files=archivos
+                )
+            else:
+                respuesta = self._http.post(f"/bot{self._token}/{metodo}", json=datos or {})
         except httpx.HTTPError as e:
             # El texto de las excepciones de httpx puede traer la URL: solo se guarda el tipo.
             logger.warning("Telegram %s: falla de red (%s)", metodo, type(e).__name__)
@@ -217,7 +237,7 @@ class TelegramClient:
         retry_after = parametros.get("retry_after") if isinstance(parametros, dict) else None
         if codigo == 429 and reintento and isinstance(retry_after, int) and retry_after <= MAX_ESPERA_429:
             _dormir(retry_after)
-            return self._llamar(metodo, datos, reintento=False)
+            return self._llamar(metodo, datos, reintento=False, archivos=archivos)
         error = TelegramError(metodo, codigo, descripcion, retry_after=retry_after)
         logger.warning("%s", error)
         raise error
@@ -256,6 +276,25 @@ class TelegramClient:
         if silencioso:
             datos["disable_notification"] = True
         resultado = self._llamar("sendMessage", datos)
+        return int(resultado["message_id"])
+
+    def enviar_voz(
+        self,
+        chat_id: int,
+        audio: bytes,
+        responder_a: int | None = None,
+        *,
+        silencioso: bool = False,
+    ) -> int:
+        """sendVoice con un Ogg/Opus (la respuesta en voz). Devuelve el message_id."""
+        datos: dict[str, Any] = {"chat_id": str(chat_id)}
+        if responder_a is not None:
+            datos["reply_parameters"] = {"message_id": responder_a, "allow_sending_without_reply": True}
+        if silencioso:
+            datos["disable_notification"] = "true"
+        resultado = self._llamar(
+            "sendVoice", datos, archivos={"voice": ("respuesta.ogg", audio, "audio/ogg")}
+        )
         return int(resultado["message_id"])
 
     def editar(

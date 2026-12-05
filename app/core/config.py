@@ -140,6 +140,15 @@ class Settings(BaseSettings):
     # Minutos de voz por empresa y por día
     VOZ_MAX_MINUTOS_DIA_EMPRESA: int = 60
 
+    # ---- Respuestas en voz (ElevenLabs) ----
+    # Si el conductor manda una nota de voz, además del texto (con sus botones) le llega
+    # la respuesta en voz. Sin llave no hay voz y todo sigue igual.
+    ELEVENLABS_API_KEY: str = ""
+    ELEVENLABS_VOZ_ID: str = "J4vZAFDEcpenkMp3f3R9"
+    ELEVENLABS_MODELO: str = "eleven_flash_v2_5"
+    # Caracteres de respuesta en voz por empresa y por día (la factura de ElevenLabs)
+    HABLA_MAX_CARACTERES_DIA_EMPRESA: int = 6000
+
     # A dónde lleva el botón «Ver en Lactis» de los mensajes del bot
     LACTIS_FRONT_URL: str = "https://lactis.maroa.co"
 
@@ -183,6 +192,11 @@ class Settings(BaseSettings):
     @property
     def voz_configurada(self) -> bool:
         return self.voz_proveedor is not None
+
+    @property
+    def habla_configurada(self) -> bool:
+        """Hay con qué contestar en voz (ElevenLabs)."""
+        return bool(self.ELEVENLABS_API_KEY.strip() and self.ELEVENLABS_VOZ_ID.strip())
 
     @property
     def telegram_bot_id(self) -> int | None:

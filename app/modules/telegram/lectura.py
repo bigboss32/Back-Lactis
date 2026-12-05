@@ -34,6 +34,7 @@ from __future__ import annotations
 import base64
 import io
 import re
+import zlib
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from typing import Any, Literal
@@ -118,8 +119,9 @@ ESQUEMA_LECTURA: dict[str, Any] = {
                     "concepto": {"type": "string"},
                     "lugar": {"anyOf": [{"type": "string"}, _NULO]},
                     "fecha": {"anyOf": [{"type": "string", "format": "date"}, _NULO]},
+                    "forma_pago": {"type": "string", "enum": list(FORMAS_PAGO)},
                 },
-                "required": ["valor_cop", "valor_literal", "categoria", "concepto", "lugar", "fecha"],
+                "required": ["valor_cop", "valor_literal", "categoria", "concepto", "lugar", "fecha", "forma_pago"],
                 "additionalProperties": False,
             },
         },
@@ -166,13 +168,14 @@ combustible (ACPM, gasolina, tanqueo), peaje, comida (desayuno, almuerzo, comida
 
 concepto: en qué fue, corto y con las palabras del conductor (máximo 8 palabras), sin el valor ni el lugar. Ejemplos: «ACPM», «almuerzo», «despinche llanta delantera». Si no se sabe, "".
 lugar: municipio o sitio si lo dice o sale en el recibo; si no, null.
-fecha: solo si el mensaje la dice («ayer», «el lunes», «el 2») o sale en el recibo. Conviértala a AAAA-MM-DD usando la fecha del mensaje. Si no, null.
+fecha: solo si el mensaje la dice («ayer», «el lunes», «el 2») o sale en el recibo. Conviértala a AAAA-MM-DD usando la fecha del mensaje (lo que dice el <mensaje_anterior>, con la fecha del mensaje anterior). Si no, null.
 
-forma_pago
+forma_pago (va en el mensaje y en cada gasto)
 - "fiado": quedó debiendo, fiado, a crédito o lo paga la empresa después.
 - "lo_pago_otro": lo pagó el dueño, la quesera, el cliente u otra persona.
 - "el_conductor": dice que lo pagó él, con los viáticos o con su plata.
 - "no_dice": no lo aclara (lo normal).
+La de cada gasto es la que dice el mensaje para ESE gasto. Si el mensaje mezcla («almuerzo 15 mil y el ACPM 800 mil quedó fiado»), el almuerzo va "no_dice", el ACPM "fiado" y la del mensaje "no_dice". Si una sola forma vale para todo, póngala en el mensaje y en cada gasto.
 
 falta
 - "nada": cada gasto tiene valor y en qué fue.
@@ -186,7 +189,8 @@ completa_anterior: true solo si hay <mensaje_anterior> y este mensaje lo complet
 nota: una frase corta solo si algo es dudoso (por ejemplo «el total está borroso»); si no, null.
 
 Ejemplos
-«almuerzo 15 mil» → gastos: [{valor_cop 15000, valor_literal «15 mil», comida, «almuerzo», lugar null, fecha null}], falta nada.
+«almuerzo 15 mil» → gastos: [{valor_cop 15000, valor_literal «15 mil», comida, «almuerzo», lugar null, fecha null, forma_pago no_dice}], falta nada.
+«hotel 80 mil lo pagó el cliente, almuerzo 15 mil» → hotel con forma_pago lo_pago_otro, almuerzo no_dice; la del mensaje no_dice.
 «tanqueé 180.000 en Puerto Boyacá» → combustible, 180000, «180.000», concepto «tanqueo», lugar «Puerto Boyacá».
 «ayer peaje 12500 y parqueadero 8 mil» → dos gastos con la fecha de ayer.
 «almuerzo con el ayudante 30 mil» → un gasto: comida, 30000, «30 mil», concepto «almuerzo con ayudante».
@@ -232,11 +236,28 @@ class GastoLeido(BaseModel):
     concepto: str
     lugar: str | None
     fecha: date | None
+    # Con valor por defecto: las lecturas guardadas antes de este campo siguen sirviendo.
+    forma_pago: _FormaPago = "no_dice"
 
-    @field_validator("categoria", mode="before")
+    @field_validator("categoria", "forma_pago", mode="before")
     @classmethod
     def _categoria_minusculas(cls, valor: Any) -> Any:
         return _a_minusculas(valor)
+
+    @field_validator("fecha", mode="before")
+    @classmethod
+    def _fecha_tolerante(cls, valor: Any) -> Any:
+        """Gemini no puede restringir el formato de la fecha («5/12/2026», «ayer»): una
+        fecha que no es AAAA-MM-DD válida queda en null (el sistema usa la del mensaje y
+        pregunta si no cuadra) en vez de botar la lectura entera."""
+        if valor is None or isinstance(valor, date):
+            return valor
+        if isinstance(valor, str):
+            try:
+                return date.fromisoformat(valor.strip()[:10])
+            except ValueError:
+                return None
+        return None
 
 
 class LecturaMensaje(BaseModel):
@@ -310,6 +331,7 @@ def armar_contenido(
     imagen: bytes | None = None,
     imagen_tipo: str = "image/jpeg",
     pdf: bytes | None = None,
+    fecha_anterior: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Los bloques del turno del usuario: primero la imagen o el PDF, después el texto.
 
@@ -368,7 +390,12 @@ def armar_contenido(
     bloques.append(
         {
             "type": "text",
-            "text": f"Fecha del mensaje: {fecha_para_el_modelo(fecha_mensaje)}.\nClase: {clase}.\n" + "\n".join(partes),
+            "text": f"Fecha del mensaje: {fecha_para_el_modelo(fecha_mensaje)}.\n"
+            + (
+                f"Fecha del mensaje anterior: {fecha_para_el_modelo(fecha_anterior)}.\n"
+                if anterior and fecha_anterior is not None else ""
+            )
+            + f"Clase: {clase}.\n" + "\n".join(partes),
         }
     )
     return bloques
@@ -379,13 +406,30 @@ def paginas_pdf(datos: bytes) -> int:
     """Cuántas páginas tiene un PDF. Con pypdf si está instalado; si no (o si pypdf
     no lo abre), contando «/Type /Page» en los bytes. 0 si no se encuentra ninguna."""
     try:
-        from pypdf import PdfReader  # perezoso y opcional: no está en requirements
+        from pypdf import PdfReader  # perezoso: está en requirements, pero no se depende de él
     except ImportError:
-        return len(_RE_PAGINA_PDF.findall(datos))
+        return _contar_paginas_a_mano(datos)
     try:
         return len(PdfReader(io.BytesIO(datos)).pages)
     except Exception:  # noqa: BLE001 - cualquier PDF raro: se cuenta a mano
-        return len(_RE_PAGINA_PDF.findall(datos))
+        return _contar_paginas_a_mano(datos)
+
+
+_RE_OBJSTM = re.compile(rb"/Type\s*/ObjStm.*?stream\r?\n", re.DOTALL)
+
+
+def _contar_paginas_a_mano(datos: bytes) -> int:
+    """«/Type /Page» en los bytes y TAMBIÉN dentro de los object streams comprimidos
+    (PDF 1.5+, lo normal en los recibos electrónicos): sin mirarlos daba 0 páginas y el
+    recibo se rechazaba como «no soportado»."""
+    cuantas = len(_RE_PAGINA_PDF.findall(datos))
+    for m in _RE_OBJSTM.finditer(datos):
+        try:
+            crudo = zlib.decompressobj().decompress(datos[m.end():m.end() + PDF_MAX_BYTES], PDF_MAX_BYTES)
+        except zlib.error:
+            continue
+        cuantas += len(_RE_PAGINA_PDF.findall(crudo + b" "))
+    return cuantas
 
 
 def pdf_admitido(datos: bytes) -> bool:

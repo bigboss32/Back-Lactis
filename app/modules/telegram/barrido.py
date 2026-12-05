@@ -117,6 +117,7 @@ DIAS_PARA_CREAR_VIAJE = textos.DIAS_PARA_CREAR_VIAJE  # U7: lo que se le prometi
 DIAS_AVISO_CIERRE = 3
 HORA_RESUMEN = time(20, 0)  # U4: 8 p. m. hora de Colombia
 MAX_POR_TAREA = 50  # lo que atiende cada tarea por barrido; lo demás, al minuto siguiente
+MAX_PAGINAS = 20  # páginas de MAX_POR_TAREA que mira una tarea buscando qué atender
 ERROR_VENCIDO = avisos.ERROR_VENCIDO  # entrada de la bandeja que ya no se debe mandar
 
 
@@ -205,22 +206,31 @@ def tarea_preguntas_vencidas(db: Session, ahora: datetime) -> None:
     Excepción: «¿Cambio almuerzo $23.000 por $32.000?» (U6). Si vence, el gasto sigue
     anotado con el valor de antes, así que no hay nada que avisar: decir «no quedó
     anotado» sería falso."""
-    candidatos = db.scalars(
+    consulta = (
         select(TelegramMensaje)
         .where(
             TelegramMensaje.resultado == RESULTADO_PREGUNTA,
             TelegramMensaje.deleted_at.is_(None),
             TelegramMensaje.updated_at < ahora - timedelta(hours=min(HORAS_FALTA_DATO, HORAS_PREGUNTA)),
         )
-        .order_by(TelegramMensaje.updated_at)
-        .limit(MAX_POR_TAREA)
-    ).all()
+        .order_by(TelegramMensaje.updated_at, TelegramMensaje.id)
+    )
     # Si el bot está apagado para la empresa (o la suscripción está bloqueada), el
-    # conductor no pudo contestar: no se le da por vencida mientras tanto.
-    vencidos = [
-        m.id for m in candidatos
-        if _vencida(m, ahora) and not bot_bloqueado(db, m.empresa_id)
-    ]
+    # conductor no pudo contestar: no se le da por vencida mientras tanto. Esas (y las que
+    # todavía no vencen) no ocupan los cupos: antes 50 de una empresa bloqueada tapaban
+    # para siempre las de las demás.
+    bloqueo: dict[uuid.UUID, bool] = {}
+    vencidos: list[uuid.UUID] = []
+    for pagina in range(MAX_PAGINAS):
+        candidatos = db.scalars(consulta.offset(pagina * MAX_POR_TAREA).limit(MAX_POR_TAREA)).all()
+        for m in candidatos:
+            if m.empresa_id not in bloqueo:
+                bloqueo[m.empresa_id] = bot_bloqueado(db, m.empresa_id)
+            if _vencida(m, ahora) and not bloqueo[m.empresa_id]:
+                vencidos.append(m.id)
+        if len(vencidos) >= MAX_POR_TAREA or len(candidatos) < MAX_POR_TAREA:
+            break
+    vencidos = vencidos[:MAX_POR_TAREA]
     db.commit()
     cliente = _Cliente()
     try:
@@ -305,15 +315,14 @@ def _era_el_mismo_seguro(mensaje: TelegramMensaje, pregunta: dict) -> bool:
 
 
 def _ya_quedo_con_otro(db: Session, mensaje: TelegramMensaje) -> bool:
-    """Otro mensaje del mismo conductor, mandado DESPUÉS, con el mismo texto (o la misma
-    foto) y que sí quedó anotado: es el mismo gasto, mandado otra vez."""
-    if not (mensaje.texto or "").strip() and not mensaje.archivo_unique_id:
+    """Otro mensaje del mismo conductor, mandado DESPUÉS, con la MISMA FOTO (mismo archivo
+    de Telegram) y que sí quedó anotado: es el mismo recibo, mandado otra vez.
+
+    El mismo texto no basta: «peaje 12500» dos veces son, muchas veces, dos peajes de la
+    misma tarifa. Darlo por «era el mismo» callaba un gasto que nadie anotó; con la
+    pregunta vencida el dueño se entera y lo revisa (U7)."""
+    if not mensaje.archivo_unique_id:
         return False
-    iguales = []
-    if (mensaje.texto or "").strip():
-        iguales.append(TelegramMensaje.texto == mensaje.texto)
-    if mensaje.archivo_unique_id:
-        iguales.append(TelegramMensaje.archivo_unique_id == mensaje.archivo_unique_id)
     return db.scalar(
         select(TelegramMensaje.id)
         .where(
@@ -321,7 +330,7 @@ def _ya_quedo_con_otro(db: Session, mensaje: TelegramMensaje) -> bool:
             TelegramMensaje.id != mensaje.id,
             TelegramMensaje.resultado == RESULTADO_ANOTADO,
             TelegramMensaje.created_at >= mensaje.created_at,
-            or_(*iguales),
+            TelegramMensaje.archivo_unique_id == mensaje.archivo_unique_id,
         )
         .limit(1)
     ) is not None
@@ -420,9 +429,15 @@ def tarea_gastos_sin_anotar(db: Session, ahora: datetime) -> None:
         por_vinculo[mensaje.vinculo_id].append(mensaje)
     cliente = _Cliente()
     try:
-        for vinculo_id, mensajes in list(por_vinculo.items())[:MAX_POR_TAREA]:
+        # Cuentan para el cupo solo los conductores a los que sí se les preguntó: los que
+        # no tienen viaje nuevo (o están bloqueados) no pueden tapar a los demás.
+        ofrecidos = 0
+        for vinculo_id, mensajes in list(por_vinculo.items())[: MAX_POR_TAREA * MAX_PAGINAS]:
+            if ofrecidos >= MAX_POR_TAREA:
+                break
             try:
-                _ofrecer(db, cliente, vinculo_id, mensajes, ahora)
+                if _ofrecer(db, cliente, vinculo_id, mensajes, ahora):
+                    ofrecidos += 1
             except Exception:  # noqa: BLE001 - un conductor raro no detiene a los demás
                 db.rollback()
                 logger.exception("Telegram: no se pudo ofrecer los gastos guardados")
@@ -436,12 +451,13 @@ def _ofrecer(
     vinculo_id: uuid.UUID,
     mensajes: Sequence[TelegramMensaje],
     ahora: datetime,
-) -> None:
+) -> bool:
+    """True si se le preguntó (o se intentó) «¿Los anoto ahí?»."""
     vinculo = db.get(TelegramVinculo, vinculo_id)
     if not _vivo(vinculo, VINCULO_CONDUCTOR):
-        return
+        return False
     if bot_bloqueado(db, vinculo.empresa_id):
-        return  # se le pregunta cuando el bot vuelva a poder anotar (dentro de los 7 días)
+        return False  # se le pregunta cuando el bot vuelva a poder anotar (dentro de los 7 días)
     empresa = procesador._nombre_empresa(db, vinculo.empresa_id)
     viajes = sorted(viajes_en_curso_de(db, vinculo), key=lambda v: _utc(v.created_at), reverse=True)
     ofrecibles: list[tuple[Viaje, list[int]]] = []
@@ -456,7 +472,7 @@ def _ofrecer(
             ofrecibles.append((viaje, valores))
     if not ofrecibles:
         db.rollback()
-        return
+        return False
     viaje, valores = ofrecibles[0]
     for otro, _ in ofrecibles:
         db.add(
@@ -479,19 +495,20 @@ def _ofrecer(
     except TelegramError as exc:
         if not exc.transitorio:
             logger.warning("Telegram: no salió la pregunta de gastos guardados (%s)", exc.codigo)
-            return
+            return True
         logger.warning("Telegram: la pregunta de gastos guardados queda para otro barrido")
         for viaje_id in marcados:
             fila = db.get(TelegramAvisoViaje, (viaje_id, AVISO_VIAJE_GASTOS_SIN_ANOTAR))
             if fila is not None:
                 db.delete(fila)
         db.commit()
-        return
+        return True
     # Para que un «sí» escrito se conteste como reply a esta pregunta (U3).
     fila = db.get(TelegramAvisoViaje, (viaje.id, AVISO_VIAJE_GASTOS_SIN_ANOTAR))
     if fila is not None and isinstance(message_id, int):
         fila.message_id = message_id
         db.commit()
+    return True
 
 
 def atender_gastos_sin_anotar(db: Session, cliente: Any, cb: Any) -> Resultado:
@@ -668,11 +685,21 @@ def tarea_viajes_cerrados(db: Session, ahora: datetime) -> None:
 
     Si el conductor se vinculó después de que se cerró el viaje, no se le avisa (sería lo
     primero que le llega y no lo pidió), pero el viaje queda marcado."""
-    con_conductores = select(TelegramVinculo.empresa_id).where(
-        TelegramVinculo.tipo == VINCULO_CONDUCTOR,
-        TelegramVinculo.deleted_at.is_(None),
-        TelegramVinculo.estado == VINCULO_ACTIVO,
-    )
+    # Solo empresas con el bot encendido: las apagadas no se marcan (se les avisa si lo
+    # encienden dentro de los días del aviso) y no pueden ocupar los cupos de las demás.
+    con_conductores = [
+        e for e in db.scalars(
+            select(TelegramVinculo.empresa_id).distinct().where(
+                TelegramVinculo.tipo == VINCULO_CONDUCTOR,
+                TelegramVinculo.deleted_at.is_(None),
+                TelegramVinculo.estado == VINCULO_ACTIVO,
+            )
+        ).all()
+        if settings.telegram_empresa_habilitada(e)
+    ]
+    if not con_conductores:
+        db.commit()
+        return
     viajes = db.scalars(
         select(Viaje)
         .outerjoin(
@@ -712,7 +739,13 @@ def _avisar_cierre(db: Session, cliente: _Cliente, viaje_id: uuid.UUID, ahora: d
     vinculo_id = vinculo_del_viaje(viaje.conductor_nombre, pares_conductores_activos(db, viaje.empresa_id))
     vinculo = db.get(TelegramVinculo, vinculo_id) if vinculo_id is not None else None
     if not _vivo(vinculo, VINCULO_CONDUCTOR):
-        db.rollback()
+        # Nadie a quien avisarle: el viaje queda marcado. Si el conductor se vincula
+        # después, igual no se le avisaría (se vinculó después del cierre), y sin la marca
+        # estos viajes volvían en cada barrido y tapaban los cupos de los demás.
+        db.add(TelegramAvisoViaje(
+            viaje_id=viaje.id, tipo=AVISO_VIAJE_FINALIZADO, empresa_id=viaje.empresa_id, enviado_en=ahora
+        ))
+        db.commit()
         return
     marca = TelegramAvisoViaje(
         viaje_id=viaje.id, tipo=AVISO_VIAJE_FINALIZADO, empresa_id=viaje.empresa_id, enviado_en=ahora

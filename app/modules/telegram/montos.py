@@ -276,6 +276,24 @@ def _tokens(fuente: str) -> list[_Tok]:
     return salida
 
 
+_RECIBO_COMA_MILES = re.compile(r"^\$?\s*(?P<entero>\d{1,3}(?:,\d{3})+)(?:\.(?P<dec>\d{2}))?$")
+
+
+def monto_de_recibo(literal: str | None) -> int | None:
+    """Como `monto`, pero para lo IMPRESO en un recibo: también acepta la coma como
+    separador de miles de las máquinas configuradas en inglés («$45,500», «1,023,600.00»).
+
+    En lo que escribe el conductor «180,000» sigue siendo dudoso; en un recibo esa forma
+    solo puede ser miles (nadie imprime 180 pesos con tres decimales)."""
+    valor = monto(literal)
+    if valor is not None or not literal:
+        return valor
+    m = _RECIBO_COMA_MILES.match(literal.strip().rstrip(";:!?").strip())
+    if m is None or (m["dec"] is not None and set(m["dec"]) != {"0"}):
+        return None
+    return int(m["entero"].replace(",", ""))
+
+
 def _cifra(texto: str, con_multiplicador: bool) -> tuple[Decimal | None, bool]:
     """(valor, es_entero) de una cifra escrita con dígitos. valor None = dudosa.
 
