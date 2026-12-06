@@ -164,6 +164,20 @@ class R2Client:
                 code="r2_error",
             ) from exc
 
+    def existe(self, clave: str) -> bool:
+        """¿Está ese objeto en el bucket? Si R2 no contesta (red, permisos) se responde
+        True: mejor un enlace que falle que esconder un archivo que sí está."""
+        try:
+            self._s3.head_object(Bucket=self._bucket, Key=clave)
+            return True
+        except Exception as exc:
+            respuesta = getattr(exc, "response", None) or {}
+            codigo = str((respuesta.get("Error") or {}).get("Code", ""))
+            if codigo in ("404", "NoSuchKey", "NotFound"):
+                return False
+            logger.warning("R2 no pudo revisar %s: %s", clave, exc)
+            return True
+
     def borrar(self, clave: str) -> None:
         """Borra el objeto del bucket.
 

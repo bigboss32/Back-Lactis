@@ -569,9 +569,11 @@ class _Motor:
         if paso is not None:
             return paso
         self.fiados = _fiados(lec)
-        if (self.fiados and len(self.fiados) == len(lec.gastos)) or (
-            not lec.gastos and lec.forma_pago in FORMAS_QUE_SE_REENVIAN
-        ):
+        # Solo se le pasa al dueño un gasto que quedó fiado. Sin ningún gasto (ni valor ni
+        # concepto) no hay nada que anotar: «Tan confiado bajando» llegó marcado «fiado» y
+        # el dueño recibió «anótelo en Lactis» de la nada. Sigue el camino de siempre
+        # (paso_falta: «¿En qué gastó y cuánto?»).
+        if self.fiados and len(self.fiados) == len(lec.gastos):
             return Reenviar(MOTIVO_FIADO_O_PAGO_OTRO, textos.fiado_o_pago_otro())
         paso = self.paso_reenviado()
         if paso is not None:

@@ -4,12 +4,12 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 import app.models_registry  # noqa: F401  (asegura el registro de todos los modelos)
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging_config import get_logger, setup_logging
+from app.utils.files import servir_subida
 from app.modules.auditoria.router import router as auditoria_router
 from app.modules.auth.router import router as auth_router
 from app.modules.bancos.router import movimientos_router as mov_bancarios_router
@@ -152,7 +152,12 @@ def create_app() -> FastAPI:
 
     uploads_dir = Path(settings.UPLOADS_DIR)
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=str(uploads_dir)), name="uploads")
+
+    @app.get("/uploads/{ruta:path}", include_in_schema=False)
+    def ver_subida(ruta: str):
+        """El archivo del disco si está (los viejos, el portátil); si no, un enlace
+        firmado de R2 de corta duración. Ver app/utils/files.py."""
+        return servir_subida(ruta)
 
     @app.get("/health", tags=["Salud"], summary="Verificación de salud del servicio")
     def health() -> dict:

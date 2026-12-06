@@ -171,7 +171,7 @@ lugar: municipio o sitio si lo dice o sale en el recibo; si no, null.
 fecha: solo si el mensaje la dice («ayer», «el lunes», «el 2») o sale en el recibo. Conviértala a AAAA-MM-DD usando la fecha del mensaje (lo que dice el <mensaje_anterior>, con la fecha del mensaje anterior). Si no, null.
 
 forma_pago (va en el mensaje y en cada gasto)
-- "fiado": quedó debiendo, fiado, a crédito o lo paga la empresa después.
+- "fiado": dice que ESE gasto quedó debiendo, fiado, a crédito o que lo paga la empresa después. Una palabra que solo se parece («confiado», «desconfiado», «fiar» en otro sentido) no es fiado: si no dice que un gasto quedó debiéndose, va "no_dice". Sin ningún gasto en el mensaje, la del mensaje va "no_dice".
 - "lo_pago_otro": lo pagó el dueño, la quesera, el cliente u otra persona.
 - "el_conductor": dice que lo pagó él, con los viáticos o con su plata.
 - "no_dice": no lo aclara (lo normal).

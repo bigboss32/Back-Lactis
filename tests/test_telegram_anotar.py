@@ -560,3 +560,100 @@ def test_el_mismo_update_procesado_otra_vez_no_anota_dos_veces(escenario, db_ses
     procesador.procesar_update(BOT_ID, datos["update_id"])
     assert len(gastos_vigentes(db_session)) == 1 and len(mensajes(db_session)) == 1
     assert len(bot.a(PEDRO_TG)) == 1
+
+
+# ================================================== las fotos van a R2 y se recuperan
+class _R2EnMemoria:
+    def __init__(self):
+        self.objetos: dict[str, bytes] = {}
+        self.borrados: list[str] = []
+
+    def subir(self, *, clave, contenido, content_type):
+        self.objetos[clave] = contenido
+
+    def existe(self, clave):
+        return clave in self.objetos
+
+    def borrar(self, clave):
+        self.borrados.append(clave)
+        self.objetos.pop(clave, None)
+
+
+def test_con_r2_la_foto_del_bot_va_a_r2_y_si_todo_se_revierte_se_borra_de_alla(
+    escenario, db_session, bot, lector, monkeypatch, tmp_path
+):
+    from app.utils import files
+
+    r2 = _R2EnMemoria()
+    monkeypatch.setattr(settings, "UPLOADS_DIR", str(tmp_path))
+    monkeypatch.setattr(files, "r2_configurado", lambda: True)
+    monkeypatch.setattr(files, "R2Client", lambda: r2)
+    bot.archivos["F1"] = JPEG
+    lee(lector, (45500, "45.500", "comida", "almuerzo"))
+    llega(mensaje(PEDRO_TG, None, photo=[{"file_id": "F1", "file_unique_id": "U1", "file_size": len(JPEG)}]))
+    (gasto,) = gastos_vigentes(db_session)
+    assert r2.objetos == {gasto.adjunto_url: JPEG}
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+    def revienta(*a, **kw):
+        raise RuntimeError("se cayó la base")
+
+    monkeypatch.setattr(avisos, "avisos_de_gasto", revienta)
+    bot.archivos["F2"] = JPEG + b"1"
+    lee(lector, (12000, "12.000", "peaje", "peaje"))
+    llega(mensaje(PEDRO_TG, None, photo=[{"file_id": "F2", "file_unique_id": "U2", "file_size": len(JPEG) + 1}]))
+    assert len(gastos_vigentes(db_session)) == 1
+    assert len(r2.borrados) == 1 and list(r2.objetos) == [gasto.adjunto_url]
+
+
+def test_recuperar_las_fotos_del_bot_que_se_perdieron_con_el_disco(
+    escenario, db_session, bot, lector, monkeypatch, tmp_path
+):
+    """El disco de Render se borró: la foto del bot vuelve desde Telegram, con la MISMA
+    ruta que ya tenía el gasto; lo subido a mano solo se cuenta."""
+    from app.modules.telegram.recuperar_fotos import recuperar
+
+    monkeypatch.setattr(settings, "UPLOADS_DIR", str(tmp_path))
+    bot.archivos["F1"] = JPEG
+    lee(lector, (45500, "45.500", "comida", "almuerzo"))
+    llega(mensaje(PEDRO_TG, None, photo=[{"file_id": "F1", "file_unique_id": "U1", "file_size": len(JPEG)}]))
+    (gasto,) = gastos_vigentes(db_session)
+    ruta = gasto.adjunto_url
+    # Una factura subida a mano a un mantenimiento, también perdida
+    client, h = escenario["client"], escenario["h"]
+    r = client.post(
+        f"{API}/mantenimientos",
+        json={"vehiculo_id": str(gasto.vehiculo_id), "fecha": "2026-07-10",
+              "descripcion": "Cambio de aceite", "valor": "200000"},
+        headers=h,
+    )
+    assert r.status_code == 201, r.text
+    r = client.post(f"{API}/mantenimientos/{r.json()['id']}/adjunto",
+                    files={"file": ("f.pdf", b"%PDF", "application/pdf")}, headers=h)
+    assert r.status_code == 200, r.text
+    for archivo in [p for p in tmp_path.rglob("*") if p.is_file()]:
+        archivo.unlink()  # el despliegue
+
+    r2 = _R2EnMemoria()
+    sin_hacer = recuperar(db_session, r2=r2, nuevo_cliente=lambda: bot, hacer=False)
+    assert sin_hacer.por_recuperar == [ruta] and r2.objetos == {}
+    assert sin_hacer.a_mano_perdidas == {"mantenimientos": 1}
+    assert "se pueden recuperar: 1" in sin_hacer.texto(False)
+
+    hecho = recuperar(db_session, r2=r2, nuevo_cliente=lambda: bot, hacer=True)
+    assert hecho.recuperadas == [ruta]
+    assert r2.objetos == {ruta: JPEG}
+    # Otra vez: ya está, no se vuelve a bajar
+    otra = recuperar(db_session, r2=r2, nuevo_cliente=lambda: bot, hacer=True)
+    assert otra.recuperadas == [] and otra.ya_estaban == 1
+
+    # Si Telegram ya no la entrega, se dice y no se sube nada
+    r2b = _R2EnMemoria()
+    del bot.archivos["F1"]
+
+    def ya_no(file_id):
+        raise TelegramError("getFile", 400, "wrong file_id")
+
+    monkeypatch.setattr(bot, "archivo", ya_no)
+    perdida = recuperar(db_session, r2=r2b, nuevo_cliente=lambda: bot, hacer=True)
+    assert perdida.no_se_pudo == [ruta] and r2b.objetos == {}

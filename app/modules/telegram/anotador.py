@@ -35,14 +35,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from fastapi import UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.core.exceptions import AppException, BusinessError, ConflictError, NotFoundError
 from app.core.logging_config import get_logger
 from app.modules.telegram import avisos, procesador, textos
@@ -120,6 +118,7 @@ from app.modules.transporte.models import (
 )
 from app.modules.transporte.viaticos_schemas import ViaticoGastoCreate, ViaticoGastoUpdate
 from app.modules.transporte.viaticos_service import ViaticosService
+from app.utils.files import borrar_subida
 
 logger = get_logger("telegram.anotador")
 
@@ -318,7 +317,7 @@ class Caso:
     archivo: bytes | None = None
     archivo_tipo: str | None = None
     anterior: TelegramMensaje | None = None
-    escritos: list[Path] = field(default_factory=list)  # fotos escritas (A12)
+    escritos: list[str] = field(default_factory=list)  # rutas de fotos guardadas (A12)
     # Lo que escribió (o dijo) para contestar la pregunta en vez de tocar el botón: «25 mil»
     # a «¿Cuánto fue?». Va en el mensaje original para que se vea de dónde salió la cifra.
     respuesta_escrita: str | None = None
@@ -548,20 +547,17 @@ def _guardar_foto(
             logger.warning("Telegram: no se pudo guardar la foto del recibo (%s)", type(exc).__name__)
             return False
         if gasto.adjunto_url:
-            caso.escritos.append(Path(settings.UPLOADS_DIR) / gasto.adjunto_url)
+            caso.escritos.append(gasto.adjunto_url)
     return True
 
 
 def _borrar_escritos(caso: Caso | None) -> None:
-    """A12: si la transacción grande se revierte, la foto que alcanzó a escribirse no
-    puede quedar huérfana en el disco."""
+    """A12: si la transacción grande se revierte, la foto que alcanzó a guardarse no
+    puede quedar huérfana (en el disco o en R2)."""
     if caso is None:
         return
     for ruta in caso.escritos:
-        try:
-            ruta.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - el disco no deja: solo queda el archivo
-            logger.warning("Telegram: no se pudo borrar una foto que quedó sin gasto")
+        borrar_subida(ruta)
     caso.escritos.clear()
 
 

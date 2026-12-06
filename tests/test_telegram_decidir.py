@@ -323,6 +323,16 @@ def test_lo_que_mueve_la_caja_o_no_pago_el_se_reenvia(lec, motivo, texto_conduct
     assert (d.resultado, d.motivo, d.texto_conductor) == (RESULTADO_REENVIADO, motivo, texto_conductor())
 
 
+@pytest.mark.parametrize("forma", ["fiado", "lo_pago_otro"])
+def test_sin_ningun_gasto_la_forma_de_pago_no_lo_manda_al_dueno(forma):
+    """«Tan confiado bajando» (nota de voz) llegó marcado «fiado» y sin gastos: al dueño le
+    llegó «anótelo en Lactis» sin nada que anotar. Sin gasto no se reenvía: se pregunta."""
+    d = decidir(entrada(lectura(forma_pago=forma), texto("tan confiado bajando")))
+    assert not isinstance(d, Reenviar)
+    p = pregunta(d, PREGUNTA_FALTA_DATO)
+    assert p.texto == textos.pregunta_falta_gasto()
+
+
 def test_consulta_correccion_y_otro_no_anotan():
     saldo = decidir(entrada(lectura(tipo="consulta_saldo"), texto("cuánto me queda")))
     assert isinstance(saldo, Responder) and saldo.consulta == CONSULTA_SALDO
