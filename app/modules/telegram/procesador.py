@@ -92,6 +92,7 @@ from app.modules.telegram.models import (
     UPDATE_TIPO_OTRO,
     VINCULO_ACTIVO,
     VINCULO_CONDUCTOR,
+    VINCULO_INVITADO,
     VINCULO_PENDIENTE,
     VINCULO_USUARIO,
     IaConsumo,
@@ -1132,7 +1133,10 @@ def _despachar(db: Session, cliente: Any, fila: TelegramUpdate) -> str:
     conductor = _vinculo_conductor(db, telegram_user_id)
     comando, argumento = _comando(texto)
     if comando == "start" and argumento:
-        desconocido = conductor is None and not _vinculos_dueno(db, telegram_user_id)
+        desconocido = (
+            conductor is None and not _vinculos_dueno(db, telegram_user_id)
+            and not _vinculos_invitado(db, telegram_user_id)
+        )
         return _canjear(db, cliente, origen, remitente, argumento, fila, desconocido=desconocido)
     if conductor is not None:
         # Pegó su enlace (o solo el código) en el chat: es un canje, no un gasto que
@@ -1145,6 +1149,14 @@ def _despachar(db: Session, cliente: Any, fila: TelegramUpdate) -> str:
     duenos = _vinculos_dueno(db, telegram_user_id)
     if duenos:
         return _atender_dueno(db, cliente, origen, duenos, comando)
+
+    invitado = _vinculos_invitado(db, telegram_user_id)
+    if invitado:
+        # Pegó otro enlace de invitado (de otra empresa, por ejemplo): es un canje.
+        codigo = codigo_en_texto(texto) if not comando else None
+        if codigo and ("start=" in texto or texto.strip() == codigo):
+            return _canjear(db, cliente, origen, remitente, codigo, fila)
+        return _atender_invitado(db, cliente, origen, invitado)
 
     # Desconocido: si pegó el enlace o el código en vez de tocar INICIAR (U2), se canjea.
     codigo = codigo_en_texto(texto) if not comando else None
@@ -1184,6 +1196,29 @@ def _vinculos_dueno(db: Session, telegram_user_id: int) -> list[TelegramVinculo]
             )
         ).all()
     )
+
+
+def _vinculos_invitado(db: Session, telegram_user_id: int) -> list[TelegramVinculo]:
+    return list(
+        db.scalars(
+            select(TelegramVinculo).where(
+                TelegramVinculo.tipo == VINCULO_INVITADO,
+                TelegramVinculo.telegram_user_id == telegram_user_id,
+                TelegramVinculo.deleted_at.is_(None),
+                TelegramVinculo.estado == VINCULO_ACTIVO,
+            )
+        ).all()
+    )
+
+
+def _atender_invitado(
+    db: Session, cliente: Any, origen: Origen, vinculos: list[TelegramVinculo]
+) -> str:
+    """El chat del invitado es solo para avisos: no se lee ni se anota nada de lo que
+    escriba (no tiene usuario de Lactis ni es conductor)."""
+    empresas = sorted({_nombre_empresa(db, v.empresa_id) for v in vinculos})
+    contestar(db, cliente, origen, textos.invitado_escribe(" y ".join(empresas)))
+    return UPDATE_PROCESADO
 
 
 # ------------------------------------------------------------------- vincular
@@ -2005,6 +2040,7 @@ def _callback_desvincular(db: Session, cliente: Any, cb: CallbackEntrante) -> Re
     objetivo = db.get(TelegramVinculo, objetivo_id)
     if objetivo is None:
         return RespuestaCallback(textos.no_puede_desvincular(), alerta=True)
+    es_invitado = objetivo.tipo == VINCULO_INVITADO
     dueno = db.scalars(
         select(TelegramVinculo).where(
             TelegramVinculo.tipo == VINCULO_USUARIO,
@@ -2016,7 +2052,7 @@ def _callback_desvincular(db: Session, cliente: Any, cb: CallbackEntrante) -> Re
     ).first()
     usuario = db.get(Usuario, dueno.usuario_id) if dueno is not None else None
     if usuario is None or not usuario_con_acceso(usuario, objetivo.empresa_id, "eliminar"):
-        return RespuestaCallback(textos.no_puede_desvincular(), alerta=True)
+        return RespuestaCallback(textos.no_puede_desvincular(es_invitado), alerta=True)
     if objetivo.deleted_at is not None:
         return RespuestaCallback(textos.ya_quedo_resuelto())
     servicio = TelegramVinculoService(db, contexto_de_usuario(usuario, objetivo.empresa_id))

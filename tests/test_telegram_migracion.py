@@ -74,6 +74,23 @@ def _cargar_migracion():
     return modulo
 
 
+def _cargar_invitados():
+    """La migración que después le agregó los invitados a los avisos a las tablas del bot
+    (d8f3a6c1e5b2): el modelo de hoy es el de las dos."""
+    ruta = BACK / "alembic" / "versions" / "d8f3a6c1e5b2_invitados_a_los_avisos.py"
+    spec = importlib.util.spec_from_file_location("migracion_invitados_a_los_avisos", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def _subir_al_modelo(engine) -> None:
+    """Esta migración y las que después cambiaron sus tablas: así queda lo que dice el
+    modelo de hoy."""
+    _correr(engine, _cargar_migracion().upgrade)
+    _correr(engine, _cargar_invitados().upgrade)
+
+
 def _correr(engine, funcion) -> None:
     """Corre `upgrade`/`downgrade` con un contexto de alembic de verdad."""
     with engine.begin() as conn:
@@ -239,7 +256,7 @@ def test_el_upgrade_crea_las_tablas_vacias_y_los_gastos_de_antes_quedan_de_lacti
 def test_cada_tabla_de_la_migracion_es_la_del_modelo(base_vieja, modelo):
     """Si el modelo y la migración difieren, producción (alembic) y las pruebas (create_all)
     hablan de tablas distintas: el error aparece recién en Render."""
-    _correr(base_vieja, _cargar_migracion().upgrade)
+    _subir_al_modelo(base_vieja)
     tabla = modelo.__tablename__
     de_la_migracion = {c[0]: c for c in _columnas(base_vieja, tabla)}
     del_modelo = {c.name: c for c in modelo.__table__.columns}
@@ -301,7 +318,7 @@ def test_las_columnas_nuevas_del_gasto_son_las_del_modelo(base_vieja):
 
 
 def test_despues_del_upgrade_el_orm_guarda_y_lee_y_la_base_cuida_los_valores(base_vieja):
-    _correr(base_vieja, _cargar_migracion().upgrade)
+    _subir_al_modelo(base_vieja)
     fabrica = sessionmaker(bind=base_vieja, autoflush=False, expire_on_commit=False)
     sesion = fabrica()
 

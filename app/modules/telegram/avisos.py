@@ -42,7 +42,11 @@ from app.modules.telegram.models import (
     TelegramMensaje,
     TelegramUpdate,
 )
-from app.modules.telegram.vinculos_service import duenos_para_avisar, usuario_con_acceso
+from app.modules.telegram.vinculos_service import (
+    duenos_para_avisar,
+    invitados_para_avisar,
+    usuario_con_acceso,
+)
 
 logger = get_logger("telegram.avisos")
 
@@ -428,6 +432,18 @@ def avisos_de_gasto(
         resultado.append(
             entrada(ROL_DUENO, dueno.chat_id, texto, botones=[fila], silencioso=True,
                     vinculo_id=dueno.id)
+        )
+    # Los invitados (sin usuario de Lactis): el mismo aviso, SIN botones. [Deshacer] y
+    # [Ver en Lactis] se los rechazaría el servidor: no tienen con qué entrar.
+    ya = {e["chat_id"] for e in resultado}
+    for invitado in invitados_para_avisar(db, empresa_id):
+        if excluir_telegram_user_id is not None and invitado.telegram_user_id == excluir_telegram_user_id:
+            continue
+        if invitado.avisos_modo != AVISOS_CADA_GASTO or invitado.chat_id in ya:
+            continue
+        resultado.append(
+            entrada(ROL_DUENO, invitado.chat_id, texto, botones=None, silencioso=True,
+                    vinculo_id=invitado.id)
         )
     return resultado
 

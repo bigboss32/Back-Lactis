@@ -52,6 +52,7 @@ from app.modules.telegram.models import (
     BAJA_USUARIO_SIN_ACCESO,
     VINCULO_ACTIVO,
     VINCULO_CONDUCTOR,
+    VINCULO_INVITADO,
     VINCULO_PENDIENTE,
     VINCULO_USUARIO,
     TelegramCodigo,
@@ -60,6 +61,7 @@ from app.modules.telegram.models import (
 from app.modules.telegram import textos
 from app.modules.telegram.nombres import clave_conductor, coincide_flexible, vinculo_del_viaje
 from app.modules.telegram.schemas import (
+    InvitadoRead,
     MiVinculoRead,
     SugerenciaConductor,
     SugerenciasConductoresTransporte,
@@ -80,6 +82,9 @@ MINUTOS_CODIGO_PROPIO = 30
 MINUTOS_CONFIRMAR_PROPIO = 30
 # Más enlaces sin usar que esto no tiene sentido y llena la tabla de basura.
 MAX_CODIGOS_PENDIENTES = 20
+# Invitados a los avisos por empresa (los que ya reciben más las invitaciones sin usar):
+# los avisos llevan plata y nombres, y cada uno es un mensaje más por gasto.
+MAX_INVITADOS = 10
 
 # El parámetro `start` de Telegram solo admite [A-Za-z0-9_-], hasta 64 caracteres.
 # `token_urlsafe(16)` da 22 de esos (128 bits).
@@ -94,6 +99,8 @@ CANJE_INVALIDO = "invalido"  # no existe, ya se usó, venció, lo anularon o no 
 CANJE_OTRA_EMPRESA = "otra_empresa"  # ese Telegram ya es conductor de otra empresa
 CANJE_YA_VINCULADO = "ya_vinculado"  # el conductor abrió otra vez SU enlace ya usado
 CANJE_BOT_APAGADO = "bot_apagado"  # el bot no está activo para la empresa del enlace
+CANJE_INVITADO = "invitado"  # quedó invitado a los avisos (activo)
+CANJE_YA_RECIBE = "ya_recibe"  # ese Telegram ya recibe los avisos de esa empresa
 
 # ------------------------------------------------------------------------ textos
 # Los textos viven en textos.py (una sola fuente).
@@ -459,6 +466,39 @@ def duenos_para_avisar(
     return resultado
 
 
+def invitados_para_avisar(db: Session, empresa_id: uuid.UUID) -> list[TelegramVinculo]:
+    """Los invitados ACTIVOS de la empresa: reciben los avisos de los gastos anotados, sin
+    botones (no tienen usuario de Lactis: cualquier botón se lo rechazaría el servidor)."""
+    return list(
+        db.scalars(
+            select(TelegramVinculo)
+            .where(
+                TelegramVinculo.empresa_id == empresa_id,
+                TelegramVinculo.tipo == VINCULO_INVITADO,
+                TelegramVinculo.deleted_at.is_(None),
+                TelegramVinculo.estado == VINCULO_ACTIVO,
+            )
+            .order_by(TelegramVinculo.vinculado_en)
+        ).all()
+    )
+
+
+def _telegram_ya_recibe(
+    db: Session, empresa_id: uuid.UUID, telegram_user_id: int
+) -> TelegramVinculo | None:
+    """El vínculo con el que ese Telegram YA recibe los avisos de la empresa (como usuario
+    de Lactis o como invitado), si lo hay: dos vínculos le mandarían cada aviso dos veces."""
+    return db.scalars(
+        select(TelegramVinculo).where(
+            TelegramVinculo.empresa_id == empresa_id,
+            TelegramVinculo.telegram_user_id == telegram_user_id,
+            TelegramVinculo.tipo.in_((VINCULO_USUARIO, VINCULO_INVITADO)),
+            TelegramVinculo.deleted_at.is_(None),
+            TelegramVinculo.estado == VINCULO_ACTIVO,
+        )
+    ).first()
+
+
 def dar_de_baja_pendientes_vencidos(db: Session, ahora: datetime | None = None) -> int:
     """Para el barrido (A8): los vínculos de dueño que nadie confirmó en
     MINUTOS_CONFIRMAR_PROPIO se dan de baja con motivo 'sin_confirmar'. Devuelve
@@ -595,6 +635,33 @@ class TelegramCodigoService(BaseService[TelegramCodigo]):
         )
         return self._creado(obj, codigo, tiene_viajes=False, ya_vinculado=False)
 
+    def crear_para_invitado(self, nombre: str) -> TelegramCodigoCreado:
+        """Enlace para que alguien sin usuario de Lactis reciba los avisos de los gastos
+        anotados. Vence como el del conductor (TELEGRAM_CODIGO_HORAS). Un enlace nuevo con
+        el mismo nombre anula el anterior sin usar: si se perdió, se genera otro."""
+        self._exigir_bot_abierto()
+        limpio = " ".join(str(nombre or "").split())[:150]
+        if not limpio:
+            raise BusinessError("Escriba el nombre de la persona que va a recibir los avisos.")
+        clave = clave_conductor(limpio)
+        for viejo in self.pendientes(VINCULO_INVITADO):
+            if clave_conductor(viejo.invitado_nombre) == clave:
+                self._anular(viejo)
+        ocupados = len(invitados_para_avisar(self.db, self.ctx.empresa_id)) + len(
+            self.pendientes(VINCULO_INVITADO)
+        )
+        if ocupados >= MAX_INVITADOS:
+            raise BusinessError(
+                f"Ya hay {MAX_INVITADOS} personas invitadas a los avisos (contando los enlaces "
+                "sin usar). Quite a alguien o anule un enlace antes de invitar a otra.",
+                code="demasiados_invitados",
+            )
+        obj, codigo = self._crear(
+            {"tipo": VINCULO_INVITADO, "invitado_nombre": limpio},
+            _ahora() + timedelta(hours=settings.TELEGRAM_CODIGO_HORAS),
+        )
+        return self._creado(obj, codigo, tiene_viajes=False, ya_vinculado=False)
+
     def anular(self, codigo_id: uuid.UUID) -> None:
         codigo = self.repo.get_or_fail(codigo_id)
         if codigo.usado_en is not None:
@@ -612,7 +679,8 @@ class TelegramCodigoService(BaseService[TelegramCodigo]):
         enlace = enlace_de(codigo)
         return TelegramCodigoCreado(
             id=obj.id, tipo=obj.tipo, codigo=codigo, enlace=enlace, vence_en=obj.vence_en,
-            conductor_nombre=obj.conductor_nombre, tiene_viajes=tiene_viajes,
+            conductor_nombre=obj.conductor_nombre, invitado_nombre=obj.invitado_nombre,
+            tiene_viajes=tiene_viajes,
             ya_vinculado=ya_vinculado, qr_svg=qr_svg_de(enlace),
         )
 
@@ -743,6 +811,15 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
                         created_by=self.ctx.user_id, updated_by=self.ctx.user_id,
                     )
                 )
+        # Si ese Telegram estaba invitado a los avisos de la empresa, ahora los recibe como
+        # usuario: el invitado sobra (le llegaría cada aviso dos veces).
+        for invitado in self.db.scalars(
+            self.repo.base_query().where(
+                TelegramVinculo.tipo == VINCULO_INVITADO,
+                TelegramVinculo.telegram_user_id == vinculo.telegram_user_id,
+            )
+        ).all():
+            self.dar_de_baja(invitado, BAJA_REEMPLAZADO)
         self.db.flush()  # las bajas primero: el índice único de los activos
         antes = serialize_entity(vinculo)
         vinculo.estado = VINCULO_ACTIVO
@@ -796,6 +873,20 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
             self._audit("editar", vinculo.id, antes, serialize_entity(vinculo))
         return principal
 
+    def cambiar_avisos_invitado(self, vinculo_id: uuid.UUID, avisos_modo: str) -> TelegramVinculo:
+        """Cómo le llegan los avisos a un invitado (cada gasto, resumen o ninguno). Lo
+        decide quien administra el bot: el invitado no tiene usuario de Lactis."""
+        vinculo = self.repo.get_or_fail(vinculo_id)
+        if vinculo.tipo != VINCULO_INVITADO:
+            raise NotFoundError("Invitado no encontrado.")
+        if vinculo.avisos_modo != avisos_modo:
+            antes = serialize_entity(vinculo)
+            vinculo.avisos_modo = avisos_modo
+            vinculo.updated_by = self.ctx.user_id
+            self.db.flush()
+            self._audit("editar", vinculo.id, antes, serialize_entity(vinculo))
+        return vinculo
+
     # ------------------------------------------------------------- la página
     def estado(self) -> TelegramEstado:
         vinculos = self.db.scalars(
@@ -823,7 +914,14 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
         # necesita los dos.
         activo = mio if mio is not None and mio.estado == VINCULO_ACTIVO else self.mi_vinculo_activo()
         mi_vinculo_activo = MiVinculoRead.model_validate(activo) if activo is not None else None
-        codigos = TelegramCodigoService(self.db, self.ctx).pendientes()
+        servicio_codigos = TelegramCodigoService(self.db, self.ctx)
+        codigos = servicio_codigos.pendientes()
+        invitados = [
+            InvitadoRead.model_validate(v) for v in invitados_para_avisar(self.db, self.ctx.empresa_id)
+        ]
+        invitaciones = [
+            TelegramCodigoRead.model_validate(c) for c in servicio_codigos.pendientes(VINCULO_INVITADO)
+        ]
         return TelegramEstado(
             bot_configurado=settings.telegram_configurado,
             ia_configurada=settings.ia_configurada,
@@ -837,6 +935,9 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
             mi_vinculo_activo=mi_vinculo_activo,
             vinculos=filas,
             codigos_pendientes=[TelegramCodigoRead.model_validate(c) for c in codigos],
+            invitados=invitados,
+            invitaciones_pendientes=invitaciones,
+            max_invitados=MAX_INVITADOS,
             es_superadmin=self.ctx.is_superadmin,
         )
 
@@ -951,6 +1052,53 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
             vinculo_id=vinculo.id,
             empresa_id=codigo.empresa_id,
             teclado_fijo=True,
+            avisos=avisos,
+        )
+
+    def _canjear_invitado(
+        self, codigo: TelegramCodigo, empresa_nombre: str, datos_telegram: dict, ahora: datetime
+    ) -> ResultadoCanje:
+        """El invitado abre su enlace: desde ya recibe los avisos de los gastos anotados.
+        A los dueños se les cuenta quién lo abrió, con [Desvincular] a quien puede (por si
+        el enlace lo abrió otra persona)."""
+        telegram_user_id = datos_telegram["telegram_user_id"]
+        if _telegram_ya_recibe(self.db, codigo.empresa_id, telegram_user_id) is not None:
+            # El código NO se gasta: no se le quita a nadie y sigue sirviendo.
+            return ResultadoCanje(CANJE_YA_RECIBE, textos.ya_recibe_avisos(empresa_nombre))
+        vinculo = self._crear_vinculo(
+            {
+                **datos_telegram,
+                "tipo": VINCULO_INVITADO,
+                "invitado_nombre": codigo.invitado_nombre,
+                "estado": VINCULO_ACTIVO,
+                "vinculado_en": ahora,
+            }
+        )
+        codigo.usado_en = ahora
+        codigo.vinculo_id = vinculo.id
+        self.db.flush()
+
+        from app.modules.usuarios.models import Usuario
+
+        quien = nombre_en_telegram(vinculo.telegram_usuario, vinculo.telegram_nombre)
+        botones = [[{"text": textos.BOTON_DESVINCULAR, "callback_data": f"dv:{vinculo.id.hex}"}]]
+        avisos: list[AvisoTelegram] = []
+        for dueno in duenos_para_avisar(self.db, codigo.empresa_id):
+            usuario = self.db.get(Usuario, dueno.usuario_id) if dueno.usuario_id else None
+            puede = usuario_con_acceso(usuario, codigo.empresa_id, "eliminar")
+            avisos.append(
+                AvisoTelegram(
+                    dueno.chat_id,
+                    textos.aviso_dueno_invitado_vinculado(vinculo.invitado_nombre, quien, puede),
+                    con_sonido=False,
+                    botones=botones if puede else None,
+                )
+            )
+        return ResultadoCanje(
+            CANJE_INVITADO,
+            textos.bienvenida_invitado(vinculo.invitado_nombre, empresa_nombre),
+            vinculo_id=vinculo.id,
+            empresa_id=codigo.empresa_id,
             avisos=avisos,
         )
 
@@ -1072,6 +1220,15 @@ def canjear_codigo(
                 CANJE_USUARIO_PENDIENTE, textos.dueno_falta_confirmar(),
                 vinculo_id=suyo.id, empresa_id=suyo.empresa_id,
             )
+        if (
+            suyo is not None and suyo.tipo == VINCULO_INVITADO and suyo.deleted_at is None
+            and suyo.estado == VINCULO_ACTIVO and suyo.telegram_user_id == telegram_user_id
+        ):
+            # El invitado abre otra vez su enlace: ya recibe los avisos.
+            return ResultadoCanje(
+                CANJE_YA_RECIBE, textos.ya_recibe_avisos(empresa.nombre),
+                vinculo_id=suyo.id, empresa_id=suyo.empresa_id,
+            )
         return ResultadoCanje(CANJE_INVALIDO, textos.codigo_invalido())
     if _utc(fila.vence_en) <= ahora:
         return ResultadoCanje(CANJE_INVALIDO, textos.codigo_invalido())
@@ -1085,6 +1242,8 @@ def canjear_codigo(
     servicio = TelegramVinculoService(db, contexto_del_bot(fila.empresa_id, fila.created_by))
     if fila.tipo == VINCULO_CONDUCTOR:
         return servicio._canjear_conductor(fila, empresa.nombre, datos_telegram, ahora)
+    if fila.tipo == VINCULO_INVITADO:
+        return servicio._canjear_invitado(fila, empresa.nombre, datos_telegram, ahora)
     return servicio._canjear_usuario(fila, datos_telegram, ahora)
 
 

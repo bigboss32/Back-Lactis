@@ -56,12 +56,25 @@ class MiVinculoRead(BaseSchema):
     confirmar_antes_de: datetime | None = None
 
 
+class InvitadoRead(BaseSchema):
+    """Alguien sin usuario de Lactis que recibe los avisos de los gastos anotados."""
+
+    id: uuid.UUID
+    invitado_nombre: str
+    telegram_usuario: str | None = None  # sin la @
+    telegram_nombre: str | None = None
+    vinculado_en: datetime
+    avisos_modo: str
+
+
 class TelegramCodigoRead(BaseSchema):
-    """Un enlace de conductor que todavía no se usa («Enlaces sin usar»)."""
+    """Un enlace que todavía no se usa: de conductor («Enlaces sin usar») o de invitado
+    a los avisos."""
 
     id: uuid.UUID
     tipo: str
     conductor_nombre: str | None = None
+    invitado_nombre: str | None = None
     vence_en: datetime
 
 
@@ -74,6 +87,7 @@ class TelegramCodigoCreado(BaseSchema):
     enlace: str
     vence_en: datetime
     conductor_nombre: str | None = None
+    invitado_nombre: str | None = None
     # Si hay viajes con ese nombre de conductor (si no, el diálogo avisa que lo escriba
     # igual en el viaje)
     tiene_viajes: bool = False
@@ -86,6 +100,10 @@ class TelegramCodigoCreado(BaseSchema):
 
 class CodigoConductorCreate(BaseSchema):
     conductor_nombre: str = Field(min_length=1, max_length=150)
+
+
+class CodigoInvitadoCreate(BaseSchema):
+    nombre: str = Field(min_length=1, max_length=150)
 
 
 class AvisosModoUpdate(BaseSchema):
@@ -117,6 +135,10 @@ class TelegramEstado(BaseSchema):
     mi_vinculo_activo: MiVinculoRead | None = None
     vinculos: list[TelegramVinculoRead] = Field(default_factory=list)
     codigos_pendientes: list[TelegramCodigoRead] = Field(default_factory=list)
+    # Los invitados a los avisos (sin usuario de Lactis) y sus enlaces sin usar
+    invitados: list[InvitadoRead] = Field(default_factory=list)
+    invitaciones_pendientes: list[TelegramCodigoRead] = Field(default_factory=list)
+    max_invitados: int = 0
     es_superadmin: bool = False
 
 
@@ -153,3 +175,77 @@ class WebhookEstado(BaseSchema):
     errores_24h: int = 0
     ultimos_errores: list[ErrorRecienteBot] = Field(default_factory=list)
     lecturas_hoy: int = 0
+
+
+# ------------------------------------------------------------------ gasto en IA
+# Los costos son ESTIMADOS con los precios de config.py (la factura real está en Google y
+# en ElevenLabs) y van como número con decimales, no como plata de los libros.
+# Regla de los costos: None = hubo uso y no se puede calcular (modelo o proveedor sin
+# precio configurado); 0 = no hubo uso. `completo=False` = el número es un piso: una parte
+# del uso no entró en el estimado.
+
+
+class GastoGemini(BaseSchema):
+    """Lo de Google (Gemini) en un día o en el mes: lecturas de gastos y notas de voz."""
+
+    # Llamadas a la IA cobradas (ia_consumo.lecturas): incluye reintentos y fallas.
+    lecturas: int = 0
+    # Llamadas cuyos tokens quedaron guardados (las únicas que se pueden estimar)
+    lecturas_con_tokens: int = 0
+    # Llamadas cobradas que no dejaron sus tokens: no entran en el estimado
+    lecturas_sin_tokens: int = 0
+    # Llamadas con tokens de un modelo sin precio (p. ej. Claude, u otro Gemini)
+    lecturas_sin_precio: int = 0
+    tokens_entrada: int = 0  # sin los leídos de la caché
+    tokens_cache: int = 0
+    tokens_salida: int = 0  # con los de pensamiento
+    lecturas_usd: float | None = 0
+    # Notas de voz pasadas a texto (ia_consumo.segundos_voz)
+    segundos_voz: int = 0
+    voz_usd: float | None = 0
+    usd: float | None = 0
+    cop: float | None = 0
+    completo: bool = True
+
+
+class GastoElevenLabs(BaseSchema):
+    """Lo de ElevenLabs (respuestas en voz) en un día o en el mes."""
+
+    caracteres: int = 0
+    creditos: float = 0
+    # La parte del plan mensual que corresponde a esos créditos
+    usd: float | None = 0
+    cop: float | None = 0
+
+
+class GastoIaPeriodo(BaseSchema):
+    desde: date
+    hasta: date
+    gemini: GastoGemini
+    elevenlabs: GastoElevenLabs
+    total_usd: float | None = 0
+    total_cop: float | None = 0
+    completo: bool = True
+
+
+class GastoIa(BaseSchema):
+    """GET /transporte/telegram/gasto-ia: uso y costo estimado de la IA de la empresa."""
+
+    hoy: GastoIaPeriodo
+    mes: GastoIaPeriodo  # del día 1 del mes (hora Colombia) a hoy
+    dias: list[GastoIaPeriodo] = Field(default_factory=list)  # hoy primero, hacia atrás
+    # Quién lee y quién transcribe HOY según la configuración («Google (Gemini)»…)
+    ia_servicio: str | None = None
+    voz_servicio: str | None = None
+    # Los modelos de Gemini que respondieron en el mes, y el que se usó para estimar la voz
+    modelos_gemini: list[str] = Field(default_factory=list)
+    modelo_voz: str | None = None
+    # Por qué no se pudo estimar la voz o las lecturas (texto para la pantalla), si aplica
+    motivo_sin_precio_voz: str | None = None
+    motivo_sin_precio_lecturas: str | None = None
+    habla_modelo: str
+    habla_creditos_por_caracter: float
+    habla_tope_dia: int  # HABLA_MAX_CARACTERES_DIA_EMPRESA
+    habla_plan_usd_mes: float
+    habla_creditos_mes: int  # cupo del plan (de toda la cuenta de ElevenLabs)
+    tasa_cop_por_usd: float

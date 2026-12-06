@@ -83,7 +83,7 @@ def test_la_confirmacion_se_dice_sin_signos_ni_cifras_con_puntos():
         "Le quedan $85.000 de viáticos."
     )
     assert habla.texto_para_hablar(texto) == (
-        "Entendí: almuerzo quince mil pesos (ayer), Puerto Boyacá. Anotado en el viaje número 4. "
+        "Entendí: almuerzo quince mil pesos, ayer, Puerto Boyacá. Anotado en el viaje número 4. "
         "Le quedan ochenta y cinco mil pesos de viáticos."
     )
 
@@ -91,7 +91,7 @@ def test_la_confirmacion_se_dice_sin_signos_ni_cifras_con_puntos():
 def test_cada_renglon_es_una_frase_y_las_vinetas_no_se_leen():
     texto = "Entendí:\n• peaje $12.300\n• almuerzo $18.000 (el 3 dic)\nAnotado."
     assert habla.texto_para_hablar(texto) == (
-        "Entendí: peaje doce mil trescientos pesos. almuerzo dieciocho mil pesos (el 3 de diciembre). "
+        "Entendí: peaje doce mil trescientos pesos. Almuerzo dieciocho mil pesos, el 3 de diciembre. "
         "Anotado."
     )
 
@@ -145,7 +145,17 @@ def test_sintetizar_pide_ogg_en_espanol_con_la_llave_en_el_encabezado(monkeypatc
     assert p.url.params["output_format"] == "opus_48000_64"
     assert p.headers["xi-api-key"] == LLAVE
     assert LLAVE not in str(p.url)
-    assert json.loads(p.content) == {"text": "hola", "model_id": "eleven_flash_v2_5", "language_code": "es"}
+    assert json.loads(p.content) == {
+        "text": "hola", "model_id": "eleven_flash_v2_5", "language_code": "es",
+        "voice_settings": habla.AJUSTES_DE_VOZ,
+    }
+    assert 0.5 <= habla.AJUSTES_DE_VOZ["stability"] <= 0.8 and habla.AJUSTES_DE_VOZ["style"] == 0
+
+
+def test_el_modelo_por_defecto_es_el_estable_en_espanol():
+    from app.core.config import Settings
+
+    assert Settings.model_fields["ELEVENLABS_MODELO"].default == "eleven_multilingual_v2"
 
 
 def test_un_error_de_elevenlabs_no_lleva_la_llave(monkeypatch):
@@ -395,7 +405,7 @@ def test_la_migracion_crea_la_tabla_del_modelo_y_es_la_unica_cabeza():
 
     back = Path(__file__).resolve().parents[1]
     script = ScriptDirectory.from_config(Config(str(back / "alembic.ini")))
-    assert script.get_heads() == ["c7e2b5a9d4f1"]
+    assert len(script.get_heads()) == 1 and "c7e2b5a9d4f1" in {r.revision for r in script.walk_revisions()}
     ruta = back / "alembic" / "versions" / "c7e2b5a9d4f1_respuestas_en_voz.py"
     spec = importlib.util.spec_from_file_location("migracion_respuestas_en_voz", ruta)
     migracion = importlib.util.module_from_spec(spec)

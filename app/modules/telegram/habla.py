@@ -41,6 +41,17 @@ FORMATO = "opus_48000_64"
 TIMEOUT_SEGUNDOS = 20.0
 # Lo más largo que se dice de una respuesta: una nota de voz de un minuto, más o menos.
 MAX_CARACTERES_POR_RESPUESTA = 600
+# Voz pareja y clara para quien la oye manejando: más estabilidad (se enreda menos), sin
+# actuación, y un poco más despacio de lo normal. El modelo por defecto
+# (eleven_multilingual_v2) es el más estable en español; flash es más rápido pero se
+# trababa con cifras y frases largas.
+AJUSTES_DE_VOZ = {
+    "stability": 0.6,
+    "similarity_boost": 0.8,
+    "style": 0.0,
+    "use_speaker_boost": True,
+    "speed": 0.95,
+}
 
 # Para que las pruebas usen `httpx.MockTransport` sin red.
 _transporte: httpx.BaseTransport | None = None
@@ -147,6 +158,29 @@ _RE_MILES = re.compile(r"(?<![\d.,$])\d{1,3}(?:\.\d{3})+(?![\d,]|\.\d)")
 _RE_FECHA = re.compile(r"\b(\d{1,2}) (" + "|".join(_MESES) + r")\b")
 _RE_NUMERO_VIAJE = re.compile(r"#\s?(\d+)")
 _FIN_DE_FRASE = ".,:;?!…"
+# Un enlace dicho en voz es una ristra de letras: se quita (el texto ya lo trae).
+_RE_ENLACE = re.compile(r"(?:\b(?P<en>en)\s+)?(?:https?://|\bwww\.)\S+?(?=[.,;:!?)]*(?:\s|$))")
+# «a las 2:15 p. m.» → «a las dos y quince de la tarde»
+_RE_HORA = re.compile(
+    r"\b(?:(?P<prev>a\s+)?(?P<art>las?)\s+)?(?P<h>\d{1,2}):(?P<m>\d{2})\s?(?P<ap>[ap])\.?\s?m\b(?P<punto>\.?)",
+    re.IGNORECASE,
+)
+# «15 mil», «2 millones», «1 millón»
+_RE_N_MIL = re.compile(r"(?<![\d.,])(\d{1,3}) (mil|millones|millón)\b")
+# Cifras sueltas sin puntos de miles: 12500, 15000 (no las de 8 dígitos o más: teléfonos).
+_RE_ENTERO_LARGO = re.compile(r"(?<![\d.,:$#/-])\d{4,7}(?![\d]|[.,:]\d)")
+# Listas «1) Instale…»: el número con paréntesis no se dice.
+_RE_PASO = re.compile(r"(?:(?<=\s)|^)\d\)\s+", re.MULTILINE)
+# Siglas que la voz no sabe decir; las demás palabras en MAYÚSCULAS se dicen normal
+# (en mayúsculas la voz las grita o las deletrea).
+_SIGLAS = {
+    "ACPM": "a ce pe eme",
+    "PDF": "pe de efe",
+    "MB": "megas",
+    "GPS": "ge pe ese",
+    "COP": "pesos",
+}
+_RE_MAYUSCULAS = re.compile(r"\b[A-ZÁÉÍÓÚÑ]{2,}\b")
 
 
 def _decir_pesos(m: re.Match[str]) -> str:
@@ -161,6 +195,83 @@ def _decir_pesos(m: re.Match[str]) -> str:
 
 def _decir_miles(m: re.Match[str]) -> str:
     return numero_en_palabras(int(m.group(0).replace(".", "")))
+
+
+def _numero_suelto(n: int) -> str:
+    """Como se dice un número solo, sin sustantivo detrás: 21 → «veintiuno», 1 → «uno»."""
+    texto = numero_en_palabras(n)
+    if texto.endswith("veintiún"):
+        return texto[: -len("veintiún")] + "veintiuno"
+    if texto == "un" or texto.endswith(" un"):
+        return texto + "o"
+    return texto
+
+
+def _momento_del_dia(h24: int) -> str:
+    if h24 == 0:
+        return "de la noche"
+    if h24 < 6:
+        return "de la madrugada"
+    if h24 < 12:
+        return "de la mañana"
+    if h24 == 12:
+        return "del mediodía"
+    if h24 < 19:
+        return "de la tarde"
+    return "de la noche"
+
+
+def _decir_hora(m: re.Match[str]) -> str:
+    h, minutos = int(m.group("h")), int(m.group("m"))
+    if not 1 <= h <= 12 or minutos > 59:
+        return m.group(0)
+    pm = m.group("ap").lower() == "p"
+    h24 = (h % 12) + (12 if pm else 0)
+    hora = "una" if h == 1 else _numero_suelto(h)
+    if minutos == 0:
+        dicho = hora
+    elif minutos == 30:
+        dicho = f"{hora} y media"
+    else:
+        dicho = f"{hora} y {_numero_suelto(minutos)}"
+    dicho = f"{dicho} {_momento_del_dia(h24)}"
+    if m.group("art"):
+        articulo = "la" if h == 1 else "las"
+        dicho = f"{m.group('prev') or ''}{articulo} {dicho}"
+    # El punto de «p. m.» también puede cerrar la frase: se deja si cerraba.
+    if m.group("punto"):
+        resto = m.string[m.end():]
+        if re.match(r"\s*(?:$|[A-ZÁÉÍÓÚÑ¿¡\d])", resto):
+            dicho += "."
+    return dicho
+
+
+def _decir_n_mil(m: re.Match[str]) -> str:
+    n, palabra = int(m.group(1)), m.group(2)
+    if palabra == "mil":
+        return "mil" if n == 1 else f"{numero_en_palabras(n)} mil"
+    if n == 1:
+        return "un millón"
+    return f"{numero_en_palabras(n)} millones"
+
+
+def _decir_enlace(m: re.Match[str]) -> str:
+    """«Revíselo en https://…» → «Revíselo en Lactis»; «abra este enlace: https://…» →
+    «abra este enlace: el del mensaje escrito»; suelto, se quita."""
+    if m.group("en"):
+        return "en Lactis"
+    if m.string[: m.start()].rstrip(" \t").endswith(":"):
+        return "el del mensaje escrito"
+    return ""
+
+
+def _decir_sigla(m: re.Match[str]) -> str:
+    palabra = m.group(0)
+    if palabra in _SIGLAS:
+        return _SIGLAS[palabra]
+    # «DESHECHO», «INICIAR»: se dicen como palabra. Las de 2-3 letras que no se conocen
+    # (ID, NIT) se dejan: en minúscula serían otra palabra.
+    return palabra.lower() if len(palabra) >= 4 else palabra
 
 
 def _sin_simbolos(texto: str) -> str:
@@ -186,18 +297,39 @@ def texto_para_hablar(texto: str, *, quitar: Sequence[str] = (), callar: Sequenc
         texto = re.sub(rf"(?<!\w){re.escape(nombre)}(?!\w)", reemplazos[nombre], texto, flags=re.IGNORECASE)
     # Lo que queda de «Listo, Pedro.» sin el nombre: «Listo.»
     texto = re.sub(r"[ \t]*,[ \t]*(?=[.,:;?!]|$)", "", texto, flags=re.MULTILINE)
+    texto = _RE_ENLACE.sub(_decir_enlace, texto)
+    texto = _RE_PASO.sub("", texto)
+    texto = _RE_HORA.sub(_decir_hora, texto)
     texto = _RE_PESOS.sub(_decir_pesos, texto)
     texto = _RE_MILES.sub(_decir_miles, texto)
+    texto = _RE_N_MIL.sub(_decir_n_mil, texto)
+    texto = _RE_ENTERO_LARGO.sub(lambda m: numero_en_palabras(int(m.group(0))), texto)
     texto = _RE_FECHA.sub(lambda m: f"{m.group(1)} de {_MESES[m.group(2)]}", texto)
     texto = _RE_NUMERO_VIAJE.sub(r"número \1", texto)
-    for viejo, nuevo in (("→", " a "), ("·", ","), (" – ", ", "), ("—", ", "), ("•", "")):
+    texto = _RE_MAYUSCULAS.sub(_decir_sigla, texto)
+    # «/deshacer», «/viaticos@lactisbot» → «deshacer», «viaticos»
+    texto = re.sub(r"(?<![\w/])/([a-záéíóúñ]+)(?:@\w+)?", r"\1", texto, flags=re.IGNORECASE)
+    for viejo, nuevo in (
+        (" > ", ", "),
+        ("→", " a "), ("·", ","), (" – ", ", "), ("—", ", "), ("•", ""),
+        # Paréntesis y barras: una pausa corta, no «abre paréntesis».
+        ("(", ", "), (")", ", "), (" / ", ", "), ("@", ""),
+    ):
         texto = texto.replace(viejo, nuevo)
     texto = re.sub(r"[«»\"“”*_]", "", _sin_simbolos(texto))
+    # Lo que dejan los paréntesis y los enlaces quitados: «, ,» «, .» «: ,» «en .»
+    texto = re.sub(r"[ \t]*,(?:[ \t]*,)*", ",", texto)
+    texto = re.sub(r"[ \t]*,[ \t]*(?=[.:;?!]|$)", "", texto, flags=re.MULTILINE)
+    texto = re.sub(r"([:;¿¡])[ \t]*,", r"\1", texto)
+    texto = re.sub(r"[ \t]*:[ \t]*(?=[.,;?!])", "", texto)
     frases: list[str] = []
     for renglon in texto.splitlines():
         renglon = " ".join(renglon.split()).strip(" ,")
         if not renglon:
             continue
+        # Frase nueva con mayúscula (la voz entona distinto «. deshecho» que «. Deshecho»).
+        if not frases or frases[-1][-1] in ".?!…":
+            renglon = renglon[0].upper() + renglon[1:]
         if renglon[-1] not in _FIN_DE_FRASE:
             renglon += "."
         frases.append(renglon)
@@ -224,8 +356,9 @@ def sintetizar(texto: str) -> bytes:
                 headers={"xi-api-key": llave},
                 json={
                     "text": texto,
-                    "model_id": settings.ELEVENLABS_MODELO.strip() or "eleven_flash_v2_5",
+                    "model_id": settings.ELEVENLABS_MODELO.strip() or "eleven_multilingual_v2",
                     "language_code": "es",
+                    "voice_settings": AJUSTES_DE_VOZ,
                 },
             )
     except httpx.HTTPError as e:

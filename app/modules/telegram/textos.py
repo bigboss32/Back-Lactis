@@ -553,8 +553,46 @@ def marca_desvinculado(texto: str, quien: str) -> str:
     return f"{texto}\n\nDesvinculado por {quien}."
 
 
-def no_puede_desvincular() -> str:
+def no_puede_desvincular(invitado: bool = False) -> str:
+    if invitado:
+        return "Usted no puede quitarle los avisos a esta persona."
     return "Usted no puede desvincular a este conductor."
+
+
+# ------------------------------------------------------------ invitados a los avisos
+def bienvenida_invitado(nombre: str, empresa: str) -> str:
+    """Al invitado cuando abre su enlace: desde ya le llegan los avisos."""
+    return (
+        f"Listo, {nombre}. Desde ahora le llegan aquí los gastos de viaje que anotan los "
+        f"conductores de {empresa}. Este chat es solo para avisos: no tiene que responder nada."
+    )
+
+
+def ya_recibe_avisos(empresa: str) -> str:
+    """Quien abre un enlace de invitado y ya recibe los avisos de esa empresa en este
+    Telegram (como invitado o como usuario de Lactis)."""
+    return f"Este Telegram ya recibe los avisos de {empresa}. No hay que hacer nada más."
+
+
+def aviso_dueno_invitado_vinculado(nombre: str, telegram: str, puede_desvincular: bool = True) -> str:
+    """A cada dueño cuando un invitado abre su enlace. [Desvincular] solo a quien puede."""
+    if not puede_desvincular:
+        return (
+            f"{nombre} ya recibe los avisos de los gastos en su Telegram ({telegram}). Si no "
+            "es esa persona, pídale a quien administra Lactis que se los quite."
+        )
+    return (
+        f"{nombre} ya recibe los avisos de los gastos en su Telegram ({telegram}). Si no es "
+        f"esa persona, toque {BOTON_DESVINCULAR}."
+    )
+
+
+def invitado_escribe(empresa: str) -> str:
+    """Al invitado que le escribe al bot: aquí no se anota nada."""
+    return (
+        f"Este chat es solo para los avisos de {empresa}. Si ya no quiere recibirlos, pídale "
+        "a quien lo invitó que se los quite en Lactis."
+    )
 
 
 def desvinculado_listo() -> str:

@@ -51,11 +51,26 @@ JSON_NULO = JSON(none_as_null=True)
 # Las condiciones de los índices únicos parciales de los vínculos de usuario (A8).
 SOLO_USUARIO_ACTIVO = "tipo='usuario' AND deleted_at IS NULL AND estado='activo'"
 SOLO_USUARIO_PENDIENTE = "tipo='usuario' AND deleted_at IS NULL AND estado='pendiente'"
+SOLO_INVITADO_ACTIVO = "tipo='invitado' AND deleted_at IS NULL"
+
+# La forma de cada tipo de vínculo (la CHECK `ck_telegram_vinculos_forma`).
+FORMA_VINCULO = (
+    "(tipo='conductor' AND conductor_nombre IS NOT NULL AND conductor_clave IS NOT NULL"
+    " AND usuario_id IS NULL) OR "
+    "(tipo='usuario' AND usuario_id IS NOT NULL AND conductor_nombre IS NULL"
+    " AND conductor_clave IS NULL) OR "
+    "(tipo='invitado' AND invitado_nombre IS NOT NULL AND usuario_id IS NULL"
+    " AND conductor_nombre IS NULL AND conductor_clave IS NULL)"
+)
+TIPOS_EN_SQL = "tipo IN ('conductor','usuario','invitado')"
 
 # ------------------------------------------------------------------ vínculos
 VINCULO_CONDUCTOR = "conductor"
 VINCULO_USUARIO = "usuario"
-TIPOS_VINCULO = (VINCULO_CONDUCTOR, VINCULO_USUARIO)
+# Alguien sin usuario de Lactis a quien el dueño invitó a recibir los avisos de los gastos
+# anotados (el contador, un socio, la familia). Solo lee: ningún botón, ningún comando.
+VINCULO_INVITADO = "invitado"
+TIPOS_VINCULO = (VINCULO_CONDUCTOR, VINCULO_USUARIO, VINCULO_INVITADO)
 
 # El vínculo usa la columna `estado` del AuditMixin. El del dueño nace 'pendiente' hasta
 # que lo confirma en Lactis (alguien que vio el enlace por encima del hombro no puede
@@ -247,14 +262,8 @@ class TelegramVinculo(TenantMixin, AuditMixin, Base):
 
     __tablename__ = "telegram_vinculos"
     __table_args__ = (
-        CheckConstraint("tipo IN ('conductor','usuario')", name="ck_telegram_vinculos_tipo"),
-        CheckConstraint(
-            "(tipo='conductor' AND conductor_nombre IS NOT NULL AND conductor_clave IS NOT NULL"
-            " AND usuario_id IS NULL) OR "
-            "(tipo='usuario' AND usuario_id IS NOT NULL AND conductor_nombre IS NULL"
-            " AND conductor_clave IS NULL)",
-            name="ck_telegram_vinculos_forma",
-        ),
+        CheckConstraint(TIPOS_EN_SQL, name="ck_telegram_vinculos_tipo"),
+        CheckConstraint(FORMA_VINCULO, name="ck_telegram_vinculos_forma"),
         CheckConstraint(
             "estado IN ('pendiente','activo','inactivo')", name="ck_telegram_vinculos_estado"
         ),
@@ -298,9 +307,18 @@ class TelegramVinculo(TenantMixin, AuditMixin, Base):
             postgresql_where=text(SOLO_USUARIO_PENDIENTE),
             sqlite_where=text(SOLO_USUARIO_PENDIENTE),
         ),
+        # Un Telegram se invita UNA vez por empresa: dos vínculos le mandarían cada aviso
+        # dos veces.
+        Index(
+            "uq_tg_invitado_chat", "empresa_id", "telegram_user_id", unique=True,
+            postgresql_where=text(SOLO_INVITADO_ACTIVO),
+            sqlite_where=text(SOLO_INVITADO_ACTIVO),
+        ),
     )
 
     tipo: Mapped[str] = mapped_column(String(10), nullable=False)
+    # Solo del invitado: el nombre con el que el dueño lo invitó («Contador», «Ana»)
+    invitado_nombre: Mapped[str | None] = mapped_column(String(150))
     conductor_nombre: Mapped[str | None] = mapped_column(String(150))  # normalizar_nombre
     conductor_clave: Mapped[str | None] = mapped_column(String(150))  # clave_de_nombre
     usuario_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("usuarios.id"), index=True)
@@ -332,12 +350,13 @@ class TelegramCodigo(TenantMixin, AuditMixin, Base):
 
     __tablename__ = "telegram_codigos"
     __table_args__ = (
-        CheckConstraint("tipo IN ('conductor','usuario')", name="ck_telegram_codigos_tipo"),
+        CheckConstraint(TIPOS_EN_SQL, name="ck_telegram_codigos_tipo"),
     )
 
     codigo_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     tipo: Mapped[str] = mapped_column(String(10), nullable=False)
     conductor_nombre: Mapped[str | None] = mapped_column(String(150))
+    invitado_nombre: Mapped[str | None] = mapped_column(String(150))
     usuario_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("usuarios.id"))
     vence_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     usado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

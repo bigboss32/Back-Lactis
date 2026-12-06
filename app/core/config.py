@@ -145,12 +145,53 @@ class Settings(BaseSettings):
     # la respuesta en voz. Sin llave no hay voz y todo sigue igual.
     ELEVENLABS_API_KEY: str = ""
     ELEVENLABS_VOZ_ID: str = "J4vZAFDEcpenkMp3f3R9"
-    ELEVENLABS_MODELO: str = "eleven_flash_v2_5"
+    ELEVENLABS_MODELO: str = "eleven_multilingual_v2"
     # Caracteres de respuesta en voz por empresa y por día (la factura de ElevenLabs)
     HABLA_MAX_CARACTERES_DIA_EMPRESA: int = 6000
 
     # A dónde lleva el botón «Ver en Lactis» de los mensajes del bot
     LACTIS_FRONT_URL: str = "https://lactis.maroa.co"
+
+    # ---- Gasto en IA (la tarjeta «Gasto en IA» de Transporte > Telegram) ----
+    # Solo sirven para ESTIMAR: la factura de verdad está en Google y en ElevenLabs.
+    #
+    # Precios de Gemini en dólares por MILLÓN de tokens, por modelo. La llave es el nombre
+    # que devuelve la API (`modelVersion`, lo que queda en telegram_mensajes.ia_modelo) o
+    # su comienzo: vale la llave más larga con que empiece el nombre. Cada modelo lleva
+    # tramos con la fecha desde la que rigen (el último cuya fecha ya llegó). Campos:
+    # entrada (texto e imagen), audio (entrada de audio, para las notas de voz), salida
+    # (incluye los tokens de pensamiento) y cache (entrada leída de la caché). Un modelo
+    # que no esté aquí no se estima: la página dice que no se puede calcular.
+    # Fuente: aistudio.google.com/docs/pricing (Standard), consultada el 5 dic 2026:
+    #  - gemini-3-flash-preview: 0,50 / audio 1,00 / salida 3,00 / caché 0,05.
+    #  - gemini-3.8-flash: precio de lanzamiento 0,75 / 3,75 / 0,075 hasta el 31 dic 2026
+    #    (un solo precio para todo tipo de entrada); desde el 1 ene 2027, 1,50 / 7,50 / 0,15.
+    # En .env va en JSON, en una sola línea.
+    GEMINI_PRECIOS_USD_MILLON: dict[str, list[dict[str, str | float]]] = {
+        "gemini-3-flash-preview": [
+            {"desde": "2025-01-01", "entrada": 0.50, "audio": 1.00, "salida": 3.00, "cache": 0.05},
+        ],
+        "gemini-3.8-flash": [
+            {"desde": "2025-01-01", "entrada": 0.75, "audio": 0.75, "salida": 3.75, "cache": 0.075},
+            {"desde": "2027-01-01", "entrada": 1.50, "audio": 1.50, "salida": 7.50, "cache": 0.15},
+        ],
+    }
+    # Tokens que Gemini cuenta por cada segundo de audio (aistudio.google.com/docs/audio).
+    # Con esto se estima la transcripción de las notas de voz, que no guarda sus tokens.
+    GEMINI_TOKENS_POR_SEGUNDO_AUDIO: int = 32
+    # El plan de ElevenLabs: cobra un valor fijo al mes por un cupo de créditos, no por
+    # llamada. eleven_multilingual_v2 (y v3/v4) gasta 1 crédito por carácter; los rápidos
+    # (ELEVENLABS_MODELOS_MEDIO_CREDITO), 0,5. Por defecto, el plan Creator: 22 USD al mes por 121.000 créditos
+    # (elevenlabs.io/pricing, consultada el 5 dic 2026). Es el cupo de TODA la cuenta,
+    # no de una empresa.
+    ELEVENLABS_PLAN_USD_MES: float = 22.0
+    ELEVENLABS_CREDITOS_MES: int = 121_000
+    # Los modelos de ElevenLabs que gastan 0,5 créditos por carácter (si su nombre lleva
+    # alguna de estas palabras). Los demás gastan 1.
+    ELEVENLABS_MODELOS_MEDIO_CREDITO: list[str] = ["flash", "turbo", "conversational"]
+    # Pesos colombianos por dólar para mostrar el estimado en pesos. Por defecto, la TRM
+    # del 5 dic 2026 (3.523,12). Cámbiela cuando se mueva mucho: es solo para estimar.
+    TASA_COP_POR_USD: float = 3523.12
 
     @property
     def is_production(self) -> bool:

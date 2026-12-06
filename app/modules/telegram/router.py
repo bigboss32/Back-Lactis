@@ -17,9 +17,13 @@ from fastapi import APIRouter, BackgroundTasks, Depends, status
 
 from app.core.context import RequestContext
 from app.core.deps import DbSession, require_permission
+from app.modules.telegram.gasto_ia import gasto_ia
 from app.modules.telegram.schemas import (
     AvisosModoUpdate,
     CodigoConductorCreate,
+    CodigoInvitadoCreate,
+    InvitadoRead,
+    GastoIa,
     MiVinculoRead,
     SugerenciasConductoresTransporte,
     TelegramCodigoCreado,
@@ -63,6 +67,19 @@ def crear_codigo_conductor(
     ctx: RequestContext = Depends(require_permission("transporte", "editar")),
 ) -> TelegramCodigoCreado:
     return TelegramCodigoService(db, ctx).crear_para_conductor(payload.conductor_nombre)
+
+
+@router.post(
+    "/telegram/codigos/invitado", response_model=TelegramCodigoCreado,
+    status_code=status.HTTP_201_CREATED,
+    summary="Enlace para que alguien sin usuario de Lactis reciba los avisos de los gastos",
+)
+def crear_codigo_invitado(
+    payload: CodigoInvitadoCreate,
+    db: DbSession,
+    ctx: RequestContext = Depends(require_permission("transporte", "editar")),
+) -> TelegramCodigoCreado:
+    return TelegramCodigoService(db, ctx).crear_para_invitado(payload.nombre)
 
 
 @router.post(
@@ -144,6 +161,21 @@ def desvincular_mio(
     _commit_y_avisar(db, background, avisos)
 
 
+@router.patch(
+    "/telegram/vinculos/{vinculo_id}/avisos", response_model=InvitadoRead,
+    summary="Cómo le llegan los avisos a un invitado: cada gasto, un resumen al día o ninguno",
+)
+def cambiar_avisos_invitado(
+    vinculo_id: uuid.UUID,
+    payload: AvisosModoUpdate,
+    db: DbSession,
+    ctx: RequestContext = Depends(require_permission("transporte", "editar")),
+) -> InvitadoRead:
+    return InvitadoRead.model_validate(
+        TelegramVinculoService(db, ctx).cambiar_avisos_invitado(vinculo_id, payload.avisos_modo)
+    )
+
+
 @router.delete(
     "/telegram/vinculos/{vinculo_id}", status_code=status.HTTP_204_NO_CONTENT,
     summary="Desvincular un Telegram (lo ya anotado no se toca)",
@@ -167,3 +199,16 @@ def sugerencias_conductores(
     ctx: RequestContext = Depends(require_permission("transporte", "consultar")),
 ) -> SugerenciasConductoresTransporte:
     return TelegramVinculoService(db, ctx).sugerencias()
+
+
+@router.get(
+    "/telegram/gasto-ia", response_model=GastoIa,
+    summary="Uso de la IA del bot y su costo ESTIMADO: hoy, el mes y los últimos días",
+)
+def gasto_ia_telegram(
+    db: DbSession,
+    ctx: RequestContext = Depends(require_permission("transporte", "consultar")),
+) -> GastoIa:
+    # Aparte de GET /telegram: es otra tarjeta, y si estas cuentas fallan, lo demás de la
+    # página (vincular, avisos) tiene que seguir cargando.
+    return gasto_ia(db, ctx.empresa_id)

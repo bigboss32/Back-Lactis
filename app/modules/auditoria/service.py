@@ -79,6 +79,6 @@ def nombres_de_autores(db: Session, ids: set[uuid.UUID]) -> dict[uuid.UUID, str]
         if v.tipo == VINCULO_CONDUCTOR:
             quien = v.conductor_nombre or "Conductor"
         else:
-            quien = duenos.get(v.usuario_id) or "Usuario"
+            quien = duenos.get(v.usuario_id) or v.invitado_nombre or "Usuario"
         nombres[v.id] = f"{quien} (Telegram)"
     return nombres

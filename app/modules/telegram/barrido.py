@@ -74,6 +74,7 @@ from app.modules.telegram.models import (
     RESULTADO_REENVIADO,
     VINCULO_ACTIVO,
     VINCULO_CONDUCTOR,
+    VINCULO_INVITADO,
     VINCULO_USUARIO,
     TelegramAvisoViaje,
     TelegramMensaje,
@@ -86,6 +87,7 @@ from app.modules.telegram.vinculos_service import (
     pares_conductores_activos,
     contexto_conductor,
     duenos_para_avisar,
+    invitados_para_avisar,
     viajes_en_curso_de,
 )
 from app.modules.transporte.models import (
@@ -831,7 +833,8 @@ def tarea_resumen_diario(db: Session, ahora: datetime) -> None:
     hoy = local.date()
     duenos = db.scalars(
         select(TelegramVinculo).where(
-            TelegramVinculo.tipo == VINCULO_USUARIO,
+            # Los invitados a los avisos también pueden recibir el resumen.
+            TelegramVinculo.tipo.in_((VINCULO_USUARIO, VINCULO_INVITADO)),
             TelegramVinculo.deleted_at.is_(None),
             TelegramVinculo.estado == VINCULO_ACTIVO,
             TelegramVinculo.avisos_modo == AVISOS_RESUMEN,
@@ -862,6 +865,8 @@ def _resumir_empresa(
     # duenos_para_avisar revisa que cada uno siga pudiendo ver transporte (y da de baja a
     # quien ya no): el resumen trae plata y nombres.
     con_acceso = {d.id for d in duenos_para_avisar(db, empresa_id, "consultar")}
+    # Los invitados no tienen usuario que revisar: reciben mientras estén activos.
+    con_acceso |= {i.id for i in invitados_para_avisar(db, empresa_id)}
     db.commit()
     texto = texto_resumen(db, empresa_id, hoy)
     for vinculo_id in ids:
