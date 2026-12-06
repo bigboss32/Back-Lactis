@@ -83,10 +83,10 @@ def _lectura(db, empresa, vinculo, creado, *, modelo="gemini-3-flash-preview", e
     ))
 
 
-def _consumo(db, empresa, dia, *, lecturas=0, segundos=0, caracteres=0):
+def _consumo(db, empresa, dia, *, lecturas=0, segundos=0, caracteres=0, creditos=None):
     db.add(IaConsumo(empresa_id=empresa.id, dia=dia, lecturas=lecturas, segundos_voz=segundos))
     if caracteres:
-        db.add(HablaConsumo(empresa_id=empresa.id, dia=dia, caracteres=caracteres))
+        db.add(HablaConsumo(empresa_id=empresa.id, dia=dia, caracteres=caracteres, creditos=creditos))
 
 
 def _utc(y, m, d, h=17):
@@ -197,6 +197,46 @@ def test_el_mes_y_los_dias_hacia_atras(client, base_datos, db_session, precios):
     assert dias["2026-11-30"]["gemini"]["lecturas_usd"] == pytest.approx(1.0)
     assert dias["2026-11-30"]["elevenlabs"]["usd"] == pytest.approx(0.22)
     assert dias["2026-12-03"]["total_usd"] == 0 and dias["2026-12-03"]["completo"] is True
+
+
+def test_cada_dia_vale_los_creditos_que_guardo_no_los_del_modelo_de_hoy(client, base_datos, db_session, precios):
+    """El 3 se habló con Flash (0,5 créditos por carácter) y hoy con Multilingual v2: el 3
+    no se cuenta al doble. Una fila sin créditos (de antes) se estima con el de hoy."""
+    empresa = base_datos["empresa_a"]
+    _consumo(db_session, empresa, date(2026, 12, 3), caracteres=1000, creditos=500.0)
+    _consumo(db_session, empresa, date(2026, 12, 4), caracteres=300)
+    _consumo(db_session, empresa, HOY, caracteres=200, creditos=200.0)
+    db_session.commit()
+
+    datos = client.get(URL, headers=auth_headers(client, "admin.a")).json()
+    dias = {d["desde"]: d for d in datos["dias"]}
+    assert dias["2026-12-03"]["elevenlabs"]["creditos"] == 500
+    assert dias["2026-12-03"]["elevenlabs"]["usd"] == pytest.approx(0.1)  # 500 × 22 / 110.000
+    assert dias["2026-12-04"]["elevenlabs"]["creditos"] == 300
+    mes = datos["mes"]["elevenlabs"]
+    assert mes["caracteres"] == 1500 and mes["creditos"] == 1000
+    assert mes["usd"] == pytest.approx(0.2)
+
+
+def test_la_voz_con_dias_sin_precio_dice_que_es_un_piso(client, base_datos, db_session, precios, monkeypatch):
+    """El modelo de la voz solo tiene precio desde el 3: el 1 no se puede estimar y lo
+    del mes es «al menos»."""
+    monkeypatch.setattr(
+        settings, "GEMINI_PRECIOS_USD_MILLON",
+        {**PRECIOS, "gemini-nuevo": [{"desde": "2026-12-03", "entrada": 1, "audio": 1, "salida": 1}]},
+    )
+    empresa = base_datos["empresa_a"]
+    v = _vinculo(db_session, empresa)
+    _lectura(db_session, empresa, v, _utc(2026, 12, 5), modelo="gemini-nuevo", entrada=10)
+    _consumo(db_session, empresa, date(2026, 12, 1), segundos=30)
+    _consumo(db_session, empresa, HOY, lecturas=1, segundos=60)
+    db_session.commit()
+
+    datos = client.get(URL, headers=auth_headers(client, "admin.a")).json()
+    assert datos["hoy"]["gemini"]["voz_completa"] is True
+    mes = datos["mes"]["gemini"]
+    assert mes["voz_completa"] is False and mes["completo"] is False
+    assert mes["voz_usd"] == pytest.approx(60 * 32 / 1_000_000)
 
 
 def test_solo_lo_de_la_empresa_del_contexto(client, base_datos, db_session, precios):

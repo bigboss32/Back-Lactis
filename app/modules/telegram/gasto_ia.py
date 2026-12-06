@@ -34,6 +34,7 @@ from app.core.config import settings
 from app.core.fechas import hoy_colombia
 from app.core.storage import HORA_COLOMBIA
 from app.modules.telegram import textos
+from app.modules.telegram.habla import creditos_por_caracter
 from app.modules.telegram.models import HablaConsumo, IaConsumo, TelegramMensaje
 from app.modules.telegram.procesador import _utc, inicio_del_dia_colombia
 from app.modules.telegram.schemas import (
@@ -86,16 +87,6 @@ def precio_gemini(modelo: str | None, dia: date) -> dict[str, float] | None:
     except (KeyError, TypeError, ValueError, AttributeError):
         # Un precio mal escrito en el .env no tumba la página: ese modelo no se estima.
         return None
-
-
-def creditos_por_caracter(modelo: str) -> float:
-    """Créditos de ElevenLabs por carácter por la API: los modelos rápidos (los de
-    `ELEVENLABS_MODELOS_MEDIO_CREDITO`) gastan 0,5; Multilingual v2, v3 y v4, 1
-    (elevenlabs.io/pricing)."""
-    nombre = (modelo or "").lower()
-    if any(marca.strip().lower() in nombre for marca in settings.ELEVENLABS_MODELOS_MEDIO_CREDITO if marca.strip()):
-        return 0.5
-    return 1.0
 
 
 def _es_gemini(modelo: str | None, uso: dict[str, Any]) -> bool:
@@ -172,6 +163,7 @@ def _periodo(desde: date, hasta: date, a: _Acumulado) -> GastoIaPeriodo:
         lecturas_usd=lecturas_usd,
         segundos_voz=a.segundos,
         voz_usd=voz_usd,
+        voz_completa=voz_completa,
         usd=gemini_usd,
         cop=_cop(gemini_usd),
         completo=lecturas_completas and voz_completa,
@@ -237,7 +229,9 @@ def gasto_ia(db: Session, empresa_id: uuid.UUID) -> GastoIa:
         if fila.dia in por_dia:
             acumulado = por_dia[fila.dia]
             acumulado.caracteres += int(fila.caracteres or 0)
-            creditos = int(fila.caracteres or 0) * cpc
+            # Los créditos que se guardaron con el modelo de ese día; una fila de antes
+            # de guardarlos se estima con el de hoy.
+            creditos = float(fila.creditos) if fila.creditos is not None else int(fila.caracteres or 0) * cpc
             acumulado.creditos += creditos
             if plan_creditos > 0 and plan_usd >= 0:
                 acumulado.habla_usd += creditos * plan_usd / plan_creditos

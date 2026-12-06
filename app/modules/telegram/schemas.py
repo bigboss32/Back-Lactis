@@ -203,6 +203,7 @@ class GastoGemini(BaseSchema):
     # Notas de voz pasadas a texto (ia_consumo.segundos_voz)
     segundos_voz: int = 0
     voz_usd: float | None = 0
+    voz_completa: bool = True  # False: algunos días sin precio, voz_usd es un piso
     usd: float | None = 0
     cop: float | None = 0
     completo: bool = True

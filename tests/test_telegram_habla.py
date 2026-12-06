@@ -152,6 +152,32 @@ def test_sintetizar_pide_ogg_en_espanol_con_la_llave_en_el_encabezado(monkeypatc
     assert 0.5 <= habla.AJUSTES_DE_VOZ["stability"] <= 0.8 and habla.AJUSTES_DE_VOZ["style"] == 0
 
 
+def test_a_multilingual_v2_no_se_le_manda_el_idioma(monkeypatch):
+    """ElevenLabs no admite `language_code` en Multilingual v2: mandárselo puede dejar al
+    bot sin voz. Solo va a los modelos que lo admiten."""
+    pedidos: list[httpx.Request] = []
+
+    def handler(peticion: httpx.Request) -> httpx.Response:
+        pedidos.append(peticion)
+        return httpx.Response(200, content=OGG, headers={"content-type": "audio/ogg"})
+
+    _con_transporte(monkeypatch, handler)
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "eleven_multilingual_v2")
+    assert habla.sintetizar("hola") == OGG
+    assert json.loads(pedidos[0].content) == {
+        "text": "hola", "model_id": "eleven_multilingual_v2", "voice_settings": habla.AJUSTES_DE_VOZ,
+    }
+    # Vacío: el modelo por defecto, tampoco con idioma
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "  ")
+    habla.sintetizar("hola")
+    assert "language_code" not in json.loads(pedidos[1].content)
+    assert json.loads(pedidos[1].content)["model_id"] == "eleven_multilingual_v2"
+    for modelo in ("eleven_flash_v2_5", "eleven_turbo_v2_5", "eleven_v3"):
+        assert habla.admite_idioma(modelo), modelo
+    for modelo in ("eleven_multilingual_v2", "eleven_monolingual_v1", "eleven_multilingual_v1", ""):
+        assert not habla.admite_idioma(modelo), modelo
+
+
 def test_el_modelo_por_defecto_es_el_estable_en_espanol():
     from app.core.config import Settings
 
@@ -356,6 +382,50 @@ def test_el_cupo_es_por_empresa_y_por_dia_y_se_suma(escenario, db_session, bot, 
     assert fila.caracteres == sum(len(d) for d in con_voz["dichos"])
 
 
+def test_cada_dia_guarda_los_creditos_del_modelo_con_que_se_hablo(escenario, db_session, monkeypatch):
+    """Si se cambia de modelo, los días de antes siguen valiendo lo que gastaron: Flash
+    0,5 créditos por carácter, Multilingual v2 1."""
+    from datetime import timedelta
+
+    empresa_id = escenario["vinculo"].empresa_id
+    monkeypatch.setattr(settings, "HABLA_MAX_CARACTERES_DIA_EMPRESA", 6000)
+    hoy = hoy_colombia()
+    ayer = hoy - timedelta(days=1)
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "eleven_flash_v2_5")
+    assert habla.reservar_caracteres(db_session, empresa_id, 400, ayer)
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "eleven_multilingual_v2")
+    assert habla.reservar_caracteres(db_session, empresa_id, 300, hoy)
+    assert habla.reservar_caracteres(db_session, empresa_id, 100, hoy)
+    habla.devolver_caracteres(db_session, empresa_id, 100, hoy)
+    db_session.expire_all()
+    filas = {f.dia: f for f in db_session.scalars(select(HablaConsumo)).all()}
+    assert (filas[ayer].caracteres, filas[ayer].creditos) == (400, 200.0)
+    assert (filas[hoy].caracteres, filas[hoy].creditos) == (300, 300.0)
+    # Lo que no cabe en el tope no suma ni caracteres ni créditos
+    assert not habla.reservar_caracteres(db_session, empresa_id, 6000, hoy)
+    db_session.expire_all()
+    assert db_session.get(HablaConsumo, (empresa_id, hoy)).creditos == 300.0
+
+
+def test_una_fila_de_antes_de_los_creditos_se_completa_con_el_modelo_de_hoy(escenario, db_session, monkeypatch):
+    empresa_id = escenario["vinculo"].empresa_id
+    monkeypatch.setattr(settings, "HABLA_MAX_CARACTERES_DIA_EMPRESA", 6000)
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "eleven_flash_v2_5")
+    hoy = hoy_colombia()
+    db_session.add(HablaConsumo(empresa_id=empresa_id, dia=hoy, caracteres=200, creditos=None))
+    db_session.commit()
+    assert habla.reservar_caracteres(db_session, empresa_id, 100, hoy)
+    db_session.expire_all()
+    fila = db_session.get(HablaConsumo, (empresa_id, hoy))
+    assert (fila.caracteres, fila.creditos) == (300, 150.0)
+    # Devolver nunca deja créditos negativos
+    monkeypatch.setattr(settings, "ELEVENLABS_MODELO", "eleven_multilingual_v2")
+    habla.devolver_caracteres(db_session, empresa_id, 300, hoy)
+    db_session.expire_all()
+    fila = db_session.get(HablaConsumo, (empresa_id, hoy))
+    assert (fila.caracteres, fila.creditos) == (0, 0.0)
+
+
 def test_responder_en_voz_quita_la_empresa_y_el_conductor(escenario, db_session, bot, con_voz):
     vinculo = escenario["vinculo"]
     ok = habla.responder_en_voz(
@@ -421,6 +491,7 @@ def test_la_migracion_crea_la_tabla_del_modelo_y_es_la_unica_cabeza():
         }
         with Operations.context(MigrationContext.configure(conn)):
             migracion.upgrade()
+            _migracion_creditos().upgrade()
         columnas = {c[1]: c for c in conn.execute(text("PRAGMA table_info(habla_consumo)"))}
         tablas = {t[0] for t in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
     assert tablas == forma_antes | {"habla_consumo"}
@@ -433,7 +504,66 @@ def test_la_migracion_crea_la_tabla_del_modelo_y_es_la_unica_cabeza():
         assert bool(pk) == columna.primary_key, nombre
     with engine.begin() as conn:
         with Operations.context(MigrationContext.configure(conn)):
+            _migracion_creditos().downgrade()
             migracion.downgrade()
         tablas = {t[0] for t in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
     assert tablas == forma_antes
+    Base.metadata.drop_all(bind=engine)
+
+
+def _migracion_creditos():
+    """La que después le agregó a habla_consumo los créditos de cada día."""
+    import importlib.util
+    from pathlib import Path
+
+    ruta = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "e6b2d9f4a7c1_creditos_de_la_voz_por_dia.py"
+    spec = importlib.util.spec_from_file_location("migracion_creditos_de_la_voz", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def test_la_migracion_de_los_creditos_cuelga_de_los_invitados_y_conserva_lo_que_habia():
+    """Sube la columna en NULL (las filas de antes no saben su modelo) sin tocar los
+    caracteres; bajarla la quita y deja la tabla como estaba."""
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    from pathlib import Path
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import StaticPool
+
+    import app.models_registry  # noqa: F401
+    from app.core.database import Base
+
+    back = Path(__file__).resolve().parents[1]
+    script = ScriptDirectory.from_config(Config(str(back / "alembic.ini")))
+    assert script.get_heads() == ["e6b2d9f4a7c1"]
+    migracion = _migracion_creditos()
+    assert (migracion.revision, migracion.down_revision) == ("e6b2d9f4a7c1", "d8f3a6c1e5b2")
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            migracion.downgrade()
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text(
+            "INSERT INTO habla_consumo (empresa_id, dia, caracteres) "
+            "VALUES ('0123456789abcdef0123456789abcdef', '2026-12-04', 450)"
+        ))
+        with Operations.context(MigrationContext.configure(conn)):
+            migracion.upgrade()
+        columnas = {c[1]: c for c in conn.execute(text("PRAGMA table_info(habla_consumo)"))}
+        filas = conn.execute(text("SELECT dia, caracteres, creditos FROM habla_consumo")).all()
+    assert columnas["creditos"][3] == 0  # admite NULL
+    assert [tuple(f) for f in filas] == [("2026-12-04", 450, None)]
+    with engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            migracion.downgrade()
+        columnas = {c[1] for c in conn.execute(text("PRAGMA table_info(habla_consumo)"))}
+        filas = conn.execute(text("SELECT dia, caracteres FROM habla_consumo")).all()
+    assert columnas == {"empresa_id", "dia", "caracteres"}
+    assert [tuple(f) for f in filas] == [("2026-12-04", 450)]
     Base.metadata.drop_all(bind=engine)

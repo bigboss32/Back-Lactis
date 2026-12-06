@@ -25,7 +25,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Sequence
 
 import httpx
-from sqlalchemy import update
+from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -342,6 +342,31 @@ def texto_para_hablar(texto: str, *, quitar: Sequence[str] = (), callar: Sequenc
 
 
 # ============================================================ ElevenLabs
+# Los modelos que aceptan `language_code` (los v2.5 y v3). Multilingual v2 NO
+# lo admite: mandárselo puede hacer fallar la voz. Con un modelo que no esté aquí no se
+# manda (sin él la voz sale igual; con él, en uno que no lo admite, puede no salir).
+MODELOS_CON_IDIOMA = ("_v2_5", "eleven_v3")
+
+
+def creditos_por_caracter(modelo: str) -> float:
+    """Créditos de ElevenLabs por carácter por la API: los modelos rápidos (los de
+    `ELEVENLABS_MODELOS_MEDIO_CREDITO`) gastan 0,5; Multilingual v2, v3 y v4, 1
+    (elevenlabs.io/pricing)."""
+    nombre = (modelo or "").lower()
+    if any(marca.strip().lower() in nombre for marca in settings.ELEVENLABS_MODELOS_MEDIO_CREDITO if marca.strip()):
+        return 0.5
+    return 1.0
+
+
+def modelo_de_voz() -> str:
+    return settings.ELEVENLABS_MODELO.strip() or "eleven_multilingual_v2"
+
+
+def admite_idioma(modelo: str) -> bool:
+    nombre = (modelo or "").lower()
+    return any(marca in nombre for marca in MODELOS_CON_IDIOMA)
+
+
 def sintetizar(texto: str) -> bytes:
     """La voz (Ogg/Opus) de `texto`. Lanza `HablaFallida` si no salió."""
     llave = settings.ELEVENLABS_API_KEY.strip()
@@ -354,12 +379,7 @@ def sintetizar(texto: str) -> bytes:
                 f"/v1/text-to-speech/{voz}",
                 params={"output_format": FORMATO},
                 headers={"xi-api-key": llave},
-                json={
-                    "text": texto,
-                    "model_id": settings.ELEVENLABS_MODELO.strip() or "eleven_multilingual_v2",
-                    "language_code": "es",
-                    "voice_settings": AJUSTES_DE_VOZ,
-                },
+                json=_cuerpo(texto),
             )
     except httpx.HTTPError as e:
         # El texto de las excepciones de httpx puede traer la URL; la llave va en un
@@ -371,6 +391,15 @@ def sintetizar(texto: str) -> bytes:
     if not audio.startswith(b"OggS"):
         raise HablaFallida("no devolvió Ogg/Opus")
     return audio
+
+
+def _cuerpo(texto: str) -> dict[str, Any]:
+    modelo = modelo_de_voz()
+    cuerpo: dict[str, Any] = {"text": texto, "model_id": modelo}
+    if admite_idioma(modelo):
+        cuerpo["language_code"] = "es"
+    cuerpo["voice_settings"] = AJUSTES_DE_VOZ
+    return cuerpo
 
 
 def _detalle(respuesta: httpx.Response) -> str:
@@ -394,19 +423,28 @@ def _insertar_si_falta(db: Session, empresa_id: uuid.UUID, dia: date) -> None:
         from sqlalchemy.dialects.sqlite import insert as insertar
     else:  # pragma: no cover - el proyecto solo corre en esas dos
         if db.get(HablaConsumo, (empresa_id, dia)) is None:
-            db.add(HablaConsumo(empresa_id=empresa_id, dia=dia, caracteres=0))
+            db.add(HablaConsumo(empresa_id=empresa_id, dia=dia, caracteres=0, creditos=0))
             db.flush()
         return
     db.execute(
         insertar(HablaConsumo)
-        .values(empresa_id=empresa_id, dia=dia, caracteres=0)
+        .values(empresa_id=empresa_id, dia=dia, caracteres=0, creditos=0)
         .on_conflict_do_nothing(index_elements=["empresa_id", "dia"])
     )
 
 
+def _creditos_del_dia(cpc: float):
+    """Los créditos que ya lleva el día. Una fila de antes de la columna (NULL) se cuenta
+    con el modelo de hoy, como se contaba antes."""
+    return func.coalesce(HablaConsumo.creditos, HablaConsumo.caracteres * cpc)
+
+
 def reservar_caracteres(db: Session, empresa_id: uuid.UUID, caracteres: int, dia: date) -> bool:
     """Suma los caracteres al día de la empresa si caben en el tope. False si no caben.
-    Hace commit (la reserva queda aunque el hilo muera después)."""
+    También suma los créditos que gastan con el modelo de AHORA: si el modelo cambia, los
+    días de antes siguen valiendo lo que gastaron. Hace commit (la reserva queda aunque
+    el hilo muera después)."""
+    cpc = creditos_por_caracter(modelo_de_voz())
     _insertar_si_falta(db, empresa_id, dia)
     resultado = db.execute(
         update(HablaConsumo)
@@ -415,7 +453,10 @@ def reservar_caracteres(db: Session, empresa_id: uuid.UUID, caracteres: int, dia
             HablaConsumo.dia == dia,
             HablaConsumo.caracteres + caracteres <= int(settings.HABLA_MAX_CARACTERES_DIA_EMPRESA),
         )
-        .values(caracteres=HablaConsumo.caracteres + caracteres)
+        .values(
+            caracteres=HablaConsumo.caracteres + caracteres,
+            creditos=_creditos_del_dia(cpc) + caracteres * cpc,
+        )
         .execution_options(synchronize_session=False)
     )
     db.commit()
@@ -423,6 +464,7 @@ def reservar_caracteres(db: Session, empresa_id: uuid.UUID, caracteres: int, dia
 
 
 def devolver_caracteres(db: Session, empresa_id: uuid.UUID, caracteres: int, dia: date) -> None:
+    cpc = creditos_por_caracter(modelo_de_voz())
     db.execute(
         update(HablaConsumo)
         .where(
@@ -430,7 +472,14 @@ def devolver_caracteres(db: Session, empresa_id: uuid.UUID, caracteres: int, dia
             HablaConsumo.dia == dia,
             HablaConsumo.caracteres >= caracteres,
         )
-        .values(caracteres=HablaConsumo.caracteres - caracteres)
+        .values(
+            caracteres=HablaConsumo.caracteres - caracteres,
+            # Sin bajar de 0 (si el modelo cambió entre la reserva y la devolución).
+            creditos=case(
+                (_creditos_del_dia(cpc) > caracteres * cpc, _creditos_del_dia(cpc) - caracteres * cpc),
+                else_=0.0,
+            ),
+        )
         .execution_options(synchronize_session=False)
     )
     db.commit()

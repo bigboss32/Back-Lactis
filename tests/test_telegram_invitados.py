@@ -26,6 +26,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.modules.telegram import textos, vinculos_service
 from app.modules.telegram.models import (
+    AVISOS_NINGUNO,
     AVISOS_RESUMEN,
     BAJA_DESVINCULADO,
     BAJA_REEMPLAZADO,
@@ -184,6 +185,33 @@ def test_un_telegram_que_ya_recibe_no_se_invita_dos_veces_y_el_enlace_no_se_gast
     assert canjear(db_session, creado["codigo"]).resultado == CANJE_INVITADO
     # Y otro enlace abierto por ella tampoco la duplica
     assert canjear(db_session, invitar(client, h, "Ana otra vez")["codigo"]).resultado == CANJE_YA_RECIBE
+    assert len(invitados(db_session)) == 1
+
+
+def test_con_los_avisos_apagados_no_se_le_dice_que_ya_los_recibe(client, base_datos, db_session, bot):
+    """«Este Telegram ya recibe los avisos» sería falso si ese vínculo los tiene en
+    «Ninguno»: se le dice que los tiene apagados y cómo prenderlos."""
+    dueno = vincular_dueno(db_session, base_datos["empresa_a"], base_datos["admin_a"])
+    dueno.avisos_modo = AVISOS_NINGUNO
+    db_session.commit()
+    h = auth_headers(client, "admin.a")
+    creado = invitar(client, h)
+    r = canjear(db_session, creado["codigo"], DUENO_TG)
+    assert r.resultado == CANJE_YA_RECIBE
+    assert r.respuesta == textos.ya_vinculado_sin_avisos("Quesera A", es_usuario=True)
+    assert "avisos apagados" in r.respuesta and "Sus avisos" in r.respuesta
+    assert invitados(db_session) == []
+
+    # La invitada a la que le apagaron los avisos abre otro enlace, o el suyo otra vez
+    assert canjear(db_session, creado["codigo"]).resultado == CANJE_INVITADO
+    (ana,) = invitados(db_session)
+    ana.avisos_modo = AVISOS_NINGUNO
+    db_session.commit()
+    otro = canjear(db_session, invitar(client, h, "Ana otra vez")["codigo"])
+    assert otro.resultado == CANJE_YA_RECIBE
+    assert otro.respuesta == textos.ya_vinculado_sin_avisos("Quesera A", es_usuario=False)
+    assert "pídale a quien lo invitó" in otro.respuesta
+    assert canjear(db_session, creado["codigo"]).respuesta == otro.respuesta
     assert len(invitados(db_session)) == 1
 
 

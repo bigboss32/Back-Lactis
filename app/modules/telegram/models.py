@@ -27,6 +27,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -452,6 +453,9 @@ class HablaConsumo(Base):
     empresa_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("empresas.id"))
     dia: Mapped[date] = mapped_column(Date)
     caracteres: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    # Los créditos que gastaron esos caracteres con el modelo de cada respuesta (0,5 o 1
+    # por carácter). NULL = fila de antes de la columna: se estima con el modelo de hoy.
+    creditos: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class TelegramAvisoViaje(Base):

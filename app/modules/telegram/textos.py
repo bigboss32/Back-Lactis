@@ -573,6 +573,21 @@ def ya_recibe_avisos(empresa: str) -> str:
     return f"Este Telegram ya recibe los avisos de {empresa}. No hay que hacer nada más."
 
 
+def ya_vinculado_sin_avisos(empresa: str, es_usuario: bool) -> str:
+    """Como `ya_recibe_avisos`, pero ese vínculo tiene los avisos en «Ninguno»: decirle
+    que ya los recibe sería falso."""
+    if es_usuario:
+        return (
+            f"Este Telegram ya está vinculado a {empresa} con su usuario de Lactis, pero con "
+            "los avisos apagados. Para recibirlos, cámbielos en Lactis > Transporte > "
+            "Telegram, en «Sus avisos»."
+        )
+    return (
+        f"Este Telegram ya está invitado a recibir los avisos de {empresa}, pero los tiene "
+        "apagados. Si los quiere recibir, pídale a quien lo invitó que se los active en Lactis."
+    )
+
+
 def aviso_dueno_invitado_vinculado(nombre: str, telegram: str, puede_desvincular: bool = True) -> str:
     """A cada dueño cuando un invitado abre su enlace. [Desvincular] solo a quien puede."""
     if not puede_desvincular:

@@ -46,6 +46,7 @@ from app.core.deps import bloqueo_de_suscripcion
 from app.core.exceptions import BusinessError, NotFoundError
 from app.core.permissions import ROL_SUPERADMIN
 from app.modules.telegram.models import (
+    AVISOS_NINGUNO,
     BAJA_DESVINCULADO,
     BAJA_REEMPLAZADO,
     BAJA_SIN_CONFIRMAR,
@@ -497,6 +498,13 @@ def _telegram_ya_recibe(
             TelegramVinculo.estado == VINCULO_ACTIVO,
         )
     ).first()
+
+
+def _texto_ya_recibe(vinculo: TelegramVinculo, empresa: str) -> str:
+    """«Ya recibe los avisos», salvo que ese vínculo los tenga apagados."""
+    if vinculo.avisos_modo == AVISOS_NINGUNO:
+        return textos.ya_vinculado_sin_avisos(empresa, vinculo.tipo == VINCULO_USUARIO)
+    return textos.ya_recibe_avisos(empresa)
 
 
 def dar_de_baja_pendientes_vencidos(db: Session, ahora: datetime | None = None) -> int:
@@ -1062,9 +1070,10 @@ class TelegramVinculoService(BaseService[TelegramVinculo]):
         A los dueños se les cuenta quién lo abrió, con [Desvincular] a quien puede (por si
         el enlace lo abrió otra persona)."""
         telegram_user_id = datos_telegram["telegram_user_id"]
-        if _telegram_ya_recibe(self.db, codigo.empresa_id, telegram_user_id) is not None:
+        ya = _telegram_ya_recibe(self.db, codigo.empresa_id, telegram_user_id)
+        if ya is not None:
             # El código NO se gasta: no se le quita a nadie y sigue sirviendo.
-            return ResultadoCanje(CANJE_YA_RECIBE, textos.ya_recibe_avisos(empresa_nombre))
+            return ResultadoCanje(CANJE_YA_RECIBE, _texto_ya_recibe(ya, empresa_nombre))
         vinculo = self._crear_vinculo(
             {
                 **datos_telegram,
@@ -1224,9 +1233,9 @@ def canjear_codigo(
             suyo is not None and suyo.tipo == VINCULO_INVITADO and suyo.deleted_at is None
             and suyo.estado == VINCULO_ACTIVO and suyo.telegram_user_id == telegram_user_id
         ):
-            # El invitado abre otra vez su enlace: ya recibe los avisos.
+            # El invitado abre otra vez su enlace: ya recibe los avisos (o los tiene apagados).
             return ResultadoCanje(
-                CANJE_YA_RECIBE, textos.ya_recibe_avisos(empresa.nombre),
+                CANJE_YA_RECIBE, _texto_ya_recibe(suyo, empresa.nombre),
                 vinculo_id=suyo.id, empresa_id=suyo.empresa_id,
             )
         return ResultadoCanje(CANJE_INVALIDO, textos.codigo_invalido())
