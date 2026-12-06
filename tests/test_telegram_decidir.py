@@ -589,23 +589,24 @@ def test_mas_de_cuatro_viajes_en_curso_muestra_los_cuatro_mas_recientes():
     assert valores(p) == [v.id.hex for v in viajes[2:]] + [RESP_NINGUNO]
 
 
-def test_unico_viaje_en_curso_viejo_pregunta_si_es_ese():
-    """A13: el viaje salió hace 10 días; puede que el nuevo no esté creado todavía."""
-    viejo = viaje(salida=HOY - timedelta(days=10))
-    e = entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=[viejo])
-    p = pregunta(decidir(e), PREGUNTA_ELEGIR_VIAJE)
-    assert p.texto == textos.pregunta_viaje_viejo(viejo.txt, HOY).texto
-    assert [(o.etiqueta, o.valor) for o in p.opciones] == [("Sí", viejo.id.hex), ("No, es de otro viaje", RESP_NO)]
-    assert decidir(contestar_escrito(e, p, "sí")).viaje == viejo
-    no = decidir(responder(e, p, RESP_NO))
-    assert isinstance(no, Reenviar) and no.motivo == MOTIVO_NO_ES_DE_SUS_VIAJES
-    assert no.texto_conductor == "No lo anoto en ese viaje. Le avisé al dueño para que lo anote donde va."
-    assert no.detalle == f"#{viejo.numero}"
+def test_unico_viaje_en_curso_se_anota_ahi_sin_preguntar_aunque_haya_salido_hace_dias():
+    """Con un solo viaje en curso se sabe cuál es: no se pregunta «¿es de ese viaje?»,
+    ni siquiera si salió hace semanas (un viaje largo sigue abierto)."""
+    for dias in (0, 7, 10, 30):
+        unico = viaje(salida=HOY - timedelta(days=dias))
+        d = decidir(entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=[unico]))
+        assert isinstance(d, Anotar), dias
+        assert d.viaje == unico
+        assert [x[1] for x in anotado(d)] == [15000]
 
 
-def test_viaje_de_siete_dias_no_es_viejo():
-    d = decidir(entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=[viaje(salida=HOY - timedelta(days=7))]))
-    assert isinstance(d, Anotar)
+def test_unico_viaje_en_curso_con_fecha_rara_igual_pregunta_la_fecha_no_el_viaje():
+    """Lo que sí se sigue preguntando es una fecha de antes de que saliera el viaje."""
+    unico = viaje(salida=HOY - timedelta(days=3))
+    lec = lectura(g(15000, "15 mil", fecha=HOY - timedelta(days=6)))
+    d = decidir(entrada(lec, texto("almuerzo 15 mil del lunes"), candidatos=[unico]))
+    pregunta(d, PREGUNTA_FECHA)
+    assert d.viaje == unico
 
 
 def test_viaje_escogido_que_quedo_anulado_se_reenvia():
@@ -940,9 +941,8 @@ def test_los_topes_salen_de_las_settings(monkeypatch):
 
     monkeypatch.setattr(settings, "TELEGRAM_TOPE_PREGUNTAR", 500_000)
     monkeypatch.setattr(settings, "TELEGRAM_TOPE_FOTO", 100_000)
-    monkeypatch.setattr(settings, "TELEGRAM_DIAS_VIAJE_VIEJO", 10)
     topes = Topes.desde_settings()
-    assert topes == Topes(preguntar=500_000, foto=100_000, dias_viaje_viejo=10)
+    assert topes == Topes(preguntar=500_000, foto=100_000)
     # Con el tope en $500.000, un ACPM de $600.000 escrito ya pregunta.
     lec = lectura(g(600_000, "600 mil", "combustible", "ACPM"))
     pregunta(decidir(entrada(lec, texto("ACPM 600 mil"), topes=topes)), PREGUNTA_VALOR_ALTO)

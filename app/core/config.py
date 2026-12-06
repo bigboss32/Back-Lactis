@@ -116,9 +116,6 @@ class Settings(BaseSettings):
     TELEGRAM_MAX_LECTURAS_DIA_GLOBAL: int = 1000
     # Cuántas horas sirve el enlace de vinculación de un conductor
     TELEGRAM_CODIGO_HORAS: int = 48
-    # Si el único viaje en curso salió hace más de estos días, el bot pregunta si el
-    # gasto es de ese viaje: un viaje que nadie cerró no debe tragarse gastos de otro.
-    TELEGRAM_DIAS_VIAJE_VIEJO: int = 7
 
     # ---- IA que lee los gastos: Claude (Anthropic) o Gemini (Google) ----
     # Vacía = automático: Claude si está ANTHROPIC_API_KEY; si no, Gemini si está

@@ -94,7 +94,6 @@ BOTON_NINGUNO = "Ninguno"
 BOTON_RECIBOS_DISTINTOS = "Son recibos distintos"
 BOTON_NO_ERA_OTRO_VALOR = "No, era otro valor"
 BOTON_SI_DE_ESE_VIAJE = "Sí, de ese viaje"
-BOTON_NO_ES_DE_OTRO_VIAJE = "No, es de otro viaje"
 BOTON_SI_ERA_EL_MISMO = "Sí, era el mismo"
 BOTON_NO_ES_OTRO = "No, es otro"
 BOTON_SI_ES_OTRO_GASTO = "Sí, es otro gasto"
@@ -1458,23 +1457,6 @@ def pregunta_elegir_viaje(
     return PreguntaTxt(
         f"Tiene {len(viajes)} viajes en curso. ¿De cuál es este gasto?",
         tuple(boton_viaje(v, referencia) for v in list(viajes)[:maximo]) + (BOTON_NINGUNO,),
-    )
-
-
-def pregunta_viaje_viejo(
-    viaje: ViajeTxt | int, *resto: Any, referencia: date | None = None
-) -> PreguntaTxt:
-    """El único viaje en curso salió hace muchos días (A13). Recibe un `ViajeTxt` (y
-    opcional la fecha de referencia) o `(numero, destino, fecha_salida)`."""
-    viaje, referencia = _viaje_y_referencia(viaje, resto, referencia)
-    salida = (
-        f", que salió el {fecha_corta(viaje.fecha_salida, referencia)}"
-        if viaje.fecha_salida is not None
-        else ""
-    )
-    return PreguntaTxt(
-        f"¿Este gasto es del viaje #{viaje.numero} a {viaje.destino}{salida}?",
-        (BOTON_SI, BOTON_NO_ES_DE_OTRO_VIAJE),
     )
 
 

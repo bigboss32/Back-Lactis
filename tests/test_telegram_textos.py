@@ -515,9 +515,6 @@ def test_preguntas_de_viaje():
         "#12 a Bogotá (salió 1 dic)", "#13 a Bogotá (salió 1 dic)", "Ninguno",
     )
     assert textos.boton_viaje(12, "Bogotá", date(2026, 12, 1)) == "#12 a Bogotá (salió 1 dic)"
-    viejo = textos.pregunta_viaje_viejo(ViajeTxt(12, "Bogotá", date(2026, 11, 20)), HOY)
-    assert viejo.texto == "¿Este gasto es del viaje #12 a Bogotá, que salió el 20 nov?"
-    assert viejo.opciones == ("Sí", "No, es de otro viaje")
     reciente = textos.pregunta_viaje_reciente(9, "Tunja", AYER, HOY)
     assert reciente.texto == (
         "No tiene un viaje en curso. ¿Este gasto es del viaje #9 a Tunja, que terminó el 3 dic?"

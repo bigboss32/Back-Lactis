@@ -236,7 +236,6 @@ class Topes:
 
     preguntar: int = 1_000_000  # TELEGRAM_TOPE_PREGUNTAR
     foto: int = 200_000  # TELEGRAM_TOPE_FOTO (A3)
-    dias_viaje_viejo: int = 7  # TELEGRAM_DIAS_VIAJE_VIEJO (A13)
 
     @classmethod
     def desde_settings(cls) -> Topes:
@@ -245,7 +244,6 @@ class Topes:
         return cls(
             preguntar=int(settings.TELEGRAM_TOPE_PREGUNTAR),
             foto=int(settings.TELEGRAM_TOPE_FOTO),
-            dias_viaje_viejo=int(settings.TELEGRAM_DIAS_VIAJE_VIEJO),
         )
 
 
@@ -950,14 +948,10 @@ class _Motor:
         if len(en_curso) >= 2:
             return None, self.pregunta_elegir_viaje(en_curso)
         if len(en_curso) == 1:
-            viaje = en_curso[0]
-            fecha_gasto = max(self.fecha_leida(g) for g in gastos.values())
-            if (fecha_gasto - viaje.fecha_salida).days > self.e.topes.dias_viaje_viejo:
-                # A13: el único viaje en curso es viejo; puede que el nuevo no esté creado.
-                ptxt = textos.pregunta_viaje_viejo(viaje.txt, self.e.fecha_mensaje)
-                valores = [(_hex(viaje), SENTIDO_SI, self.palabras_viaje(viaje)), _NO]
-                return None, self.preguntar_txt(PREGUNTA_ELEGIR_VIAJE, ptxt, "viaje", valores)
-            return viaje, None
+            # Un solo viaje en curso: es ese, sin preguntar, aunque haya salido hace días
+            # (un viaje largo sigue abierto). Si el gasto era de otro viaje, el dueño lo ve
+            # en su aviso y lo deshace; las fechas raras igual se preguntan en paso_fechas.
+            return en_curso[0], None
 
         # 0 en curso: ¿terminó uno hace poco?
         limite = self.e.fecha_mensaje - timedelta(days=DIAS_FINALIZADO_RECIENTE)

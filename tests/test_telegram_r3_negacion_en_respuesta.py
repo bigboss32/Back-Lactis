@@ -1,6 +1,6 @@
 from datetime import timedelta
 import pytest
-from app.modules.telegram.decision import RESP_MISMO, RESP_NO, RESP_OTRO, GastoVigente, decidir, interpretar_respuesta_escrita
+from app.modules.telegram.decision import RESP_MISMO, RESP_OTRO, GastoVigente, decidir, interpretar_respuesta_escrita
 from app.modules.telegram.models import PREGUNTA_DUPLICADO, PREGUNTA_ELEGIR_VIAJE
 from tests.test_telegram_decidir import HOY, MOMENTO, V12, VINCULO, entrada, g, lectura, pregunta, texto, viaje
 
@@ -33,8 +33,9 @@ def test_h1_no_es_otro_no_anota_doble():
 
 
 def test_h1_no_es_el_12_no_elige_el_12():
-    viejo = viaje(salida=HOY - timedelta(days=20))
-    d = decidir(entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=(viejo,)))
+    v12 = viaje(salida=HOY - timedelta(days=20))
+    v14 = viaje(14, "Tunja", salida=HOY - timedelta(days=2))
+    d = decidir(entrada(lectura(g(15000, "15 mil")), texto("almuerzo 15 mil"), candidatos=(v12, v14)))
     p = pregunta(d, PREGUNTA_ELEGIR_VIAJE)
     op = interpretar_respuesta_escrita(p, "no es el 12")
-    assert op is None or op.valor == RESP_NO, f"eligio {op}"
+    assert op is None or op.valor != v12.id.hex, f"eligio {op}"
