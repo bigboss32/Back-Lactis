@@ -922,14 +922,46 @@ def aviso_dueno_fiados_aparte(
     clase: str,
     texto: str | None,
     transcripcion: str | None = None,
+    con_boton_fiado: bool = False,
 ) -> str:
     """Al dueño, con sonido: lo demás del mensaje quedó anotado, pero esto no."""
-    return "\n".join([
+    lineas = [
         f"{PIDE_ACCION} {conductor} mandó esto:",
         fuente_desc(clase, texto, transcripcion),
         f"Lo demás quedó anotado, pero esto no: {_lista_fiados(fiados)}. Dice que quedó fiado "
         "o que lo pagó otra persona: anótelo en Lactis si corresponde.",
-    ])
+    ]
+    if con_boton_fiado:
+        lineas.append(_LINEA_BOTON_FIADO)
+    return "\n".join(lineas)
+
+
+# Debajo del aviso de un fiado cuando el dueño tiene [Anotar fiado en #12].
+_LINEA_BOTON_FIADO = "Si quedó fiado, toque el viaje y yo lo anoto en Lactis como deuda con quien lo fió."
+
+# A nombre de quién queda un fiado que anota el bot: Lactis pide un nombre y el bot no lo
+# sabe (la IA lee el municipio o el sitio, no quién fió). El dueño lo cambia en Lactis.
+PROVEEDOR_SIN_NOMBRE = "Proveedor sin nombre"
+
+
+def proveedor_del_fiado(lugar: str | None) -> str:
+    """«Proveedor en Puerto Boyacá», o «Proveedor sin nombre» si no se leyó el lugar."""
+    lugar = " ".join((lugar or "").split())
+    return recortar(f"Proveedor en {lugar}", 150) if lugar else PROVEEDOR_SIN_NOMBRE
+
+
+def boton_anotar_fiado(numero: int, destino: str) -> str:
+    """Botón del dueño en el aviso de un fiado: «Anotar fiado en #12 a Bogotá»."""
+    return f"Anotar fiado en #{numero} a {destino}"
+
+
+def marca_fiado_anotado(texto: str, numero: int, quien: str, proveedores: Sequence[str]) -> str:
+    """El aviso del fiado después de que un dueño tocó [Anotar fiado en #12]."""
+    nombres = ", ".join(f"«{p}»" for p in dict.fromkeys(proveedores))
+    return (
+        f"{texto}\n\n{quien} lo anotó como fiado en el viaje #{numero}, a nombre de {nombres}. "
+        "Si sabe quién lo fió, cambie ese nombre en Lactis."
+    )
 
 
 def no_es_de_sus_viajes(cuantos: int) -> str:
@@ -1559,6 +1591,7 @@ def aviso_dueno_reenvio(
     viaje_numero: int | None = None,
     con_botones_de_viaje: bool = False,
     dias_para_crear_viaje: int = DIAS_PARA_CREAR_VIAJE,
+    con_boton_fiado: bool = False,
 ) -> str:
     """Aviso CON sonido al dueño por un mensaje que no se anotó (1.6 «Reenvío», U4, U7).
 
@@ -1579,6 +1612,8 @@ def aviso_dueno_reenvio(
         )
         if con_botones_de_viaje:
             lineas.append("O toque aquí el viaje donde lo anoto.")
+    elif motivo == MOTIVO_FIADO_O_PAGO_OTRO and con_boton_fiado:
+        lineas.append(_LINEA_BOTON_FIADO)
     return "\n".join(lineas)
 
 

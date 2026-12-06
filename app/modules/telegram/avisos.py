@@ -57,6 +57,12 @@ CLAVE_CONFIRMACION = "confirmacion"  # «Anotado: …» con [Deshacer] [Ver en L
 CLAVE_PREGUNTA = "pregunta"  # una pregunta con o sin botones
 CLAVE_RESPUESTA = "respuesta"  # cualquier otra respuesta al conductor
 CLAVE_AVISO = "aviso"  # lo que le llega al dueño
+# El aviso al dueño de un gasto que quedó fiado: aparte, porque su botón [Anotar fiado]
+# lo marca solo a él (ni el «Deshacer» del conductor ni otro aviso del mismo mensaje).
+CLAVE_AVISO_FIADO = "aviso_fiado"
+# La copia del mensaje del conductor (la foto del recibo) que va antes del aviso al
+# dueño: sin texto propio, nunca se edita.
+CLAVE_COPIA = "copia"
 
 # El barrido reintenta lo que no salió solo por este tiempo: un «Anotado» que llega dos
 # días tarde ya confunde más de lo que ayuda (la plata quedó anotada igual). La edad se
@@ -75,6 +81,7 @@ PREFIJO_DESHACER = "dz"
 PREFIJO_DESHACER_SEGURO = "dz2"
 PREFIJO_PREGUNTA = "pq"
 PREFIJO_ANOTAR_EN_VIAJE = "av"
+PREFIJO_ANOTAR_FIADO = "af"  # [Anotar fiado en #12]: el dueño anota lo fiado en ese viaje
 
 
 # ================================================================ bandeja de salida
@@ -103,6 +110,21 @@ def entrada(
         "error": None,
         "creada": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def copia(
+    rol: str,
+    chat_id: int,
+    de_chat_id: int,
+    de_message_id: int,
+    *,
+    silencioso: bool = False,
+    vinculo_id: uuid.UUID | str | None = None,
+) -> dict[str, Any]:
+    """Una entrada que copia el mensaje del conductor (copyMessage) en vez de escribir."""
+    e = entrada(rol, chat_id, "", clave=CLAVE_COPIA, silencioso=silencioso, vinculo_id=vinculo_id)
+    e["copiar_de"] = [int(de_chat_id), int(de_message_id)]
+    return e
 
 
 def agregar(mensaje: TelegramMensaje, entradas: list[dict[str, Any]]) -> None:
@@ -245,10 +267,13 @@ def _entregar(
         message_id = error = None
         pendiente = False
         try:
-            message_id = cliente.enviar(
-                e["chat_id"], e["texto"], botones=e.get("botones"),
-                responder_a=e.get("responder_a"), silencioso=bool(e.get("silencioso")),
-            )
+            if e.get("copiar_de"):
+                message_id = _copiar(cliente, e)
+            else:
+                message_id = cliente.enviar(
+                    e["chat_id"], e["texto"], botones=e.get("botones"),
+                    responder_a=e.get("responder_a"), silencioso=bool(e.get("silencioso")),
+                )
         except TelegramError as exc:
             if exc.transitorio:
                 pendiente = True
@@ -295,6 +320,20 @@ def _entregar(
         i += 1
 
 
+def _copiar(cliente: Any, e: dict[str, Any]) -> int:
+    """La foto del conductor en el chat del dueño. Si no se puede por algo que no es de
+    la red (el conductor la borró, un cliente sin copyMessage), queda el error en la
+    entrada y el aviso de texto, que va después, sale igual: la foto nunca se lleva el
+    aviso por delante."""
+    de_chat_id, de_message_id = e["copiar_de"]
+    try:
+        return cliente.copiar(e["chat_id"], de_chat_id, de_message_id, silencioso=bool(e.get("silencioso")))
+    except TelegramError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise TelegramError("copyMessage", 400, type(exc).__name__) from exc
+
+
 def tarea_avisos_pendientes(db: Session, ahora: datetime) -> None:
     """Tarea del barrido (A11): vuelve a intentar lo que no salió por un error pasajero de
     Telegram. Solo lo de las últimas 24 h, medidas por entrada (`_vieja`): lo de antes se
@@ -327,6 +366,7 @@ def marcar_entradas(
     *,
     solo_rol: str | None = None,
     quitar_botones: bool = True,
+    claves: tuple[str, ...] = (CLAVE_CONFIRMACION, CLAVE_AVISO),
 ) -> list[dict[str, Any]]:
     """Cambia en la bandeja el texto de cada mensaje ya enviado (y, si `quitar_botones`,
     le quita los botones) SIN llamar a Telegram, y devuelve las ediciones que hay que
@@ -335,7 +375,7 @@ def marcar_entradas(
     lista = [dict(e) for e in (mensaje.avisos or [])]
     ediciones = []
     for e in lista:
-        if e.get("message_id") is None or e.get("clave") not in (CLAVE_CONFIRMACION, CLAVE_AVISO):
+        if e.get("message_id") is None or e.get("clave") not in claves:
             continue
         if solo_rol is not None and e.get("rol") != solo_rol:
             continue
@@ -458,13 +498,18 @@ def avisos_de_accion(
     botones_si_puede: tuple[str, ...] = (),
     texto_sin_botones: str | None = None,
     silencioso: bool = False,
+    copiar_de: tuple[int, int] | None = None,
+    clave: str = CLAVE_AVISO,
 ) -> list[dict[str, Any]]:
     """Lo que pide que el dueño haga algo (U4): con sonido y a todos los dueños activos,
     sin importar `avisos_modo`.
 
     `botones_si_puede`: los botones solo van a quien hoy puede alguna de esas acciones de
     transporte (o es superadmin); los demás reciben `texto_sin_botones`, sin botones. Un
-    botón que el servidor siempre le rechazaría no se manda."""
+    botón que el servidor siempre le rechazaría no se manda.
+
+    `copiar_de` (chat, mensaje): el mensaje del conductor (la foto del recibo) va copiado
+    justo antes del aviso, para que el dueño vea lo que tiene que anotar."""
     resultado = []
     for dueno in duenos_para_avisar(db, empresa_id, "consultar"):
         if excluir_telegram_user_id is not None and dueno.telegram_user_id == excluir_telegram_user_id:
@@ -474,9 +519,13 @@ def avisos_de_accion(
             usuario = _usuario(db, dueno.usuario_id)
             if not any(usuario_con_acceso(usuario, empresa_id, a) for a in botones_si_puede):
                 sus_botones, su_texto = None, texto_sin_botones or texto
+        if copiar_de is not None:
+            resultado.append(
+                copia(ROL_DUENO, dueno.chat_id, *copiar_de, silencioso=silencioso, vinculo_id=dueno.id)
+            )
         resultado.append(
-            entrada(ROL_DUENO, dueno.chat_id, su_texto, botones=sus_botones, silencioso=silencioso,
-                    vinculo_id=dueno.id)
+            entrada(ROL_DUENO, dueno.chat_id, su_texto, clave=clave, botones=sus_botones,
+                    silencioso=silencioso, vinculo_id=dueno.id)
         )
     return resultado
 

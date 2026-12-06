@@ -106,7 +106,7 @@ def test_la_foto_guardada_sin_viaje_y_mandada_otra_vez_no_se_anota_dos_veces(
     assert (g.resultado, g.motivo) == (RESULTADO_NO_ANOTADO, MOTIVO_ERA_EL_MISMO)
     edicion = next(e for e in bot.ediciones if e.get("message_id") == 1001 + bot.enviados.index(aviso))
     assert edicion["texto"] == f"{aviso['texto']}\n\nYa quedó anotado: llegó otra vez con la misma foto."
-    assert [e["botones"] for e in g.avisos if e["rol"] == "dueno"] == [None]
+    assert [e["botones"] for e in g.avisos if e["rol"] == "dueno" and e["clave"] != "copia"] == [None]
 
     antes = len(bot.a(PEDRO_TG))
     correr(barrido.tarea_gastos_sin_anotar)

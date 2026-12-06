@@ -66,6 +66,7 @@ class TelegramFalso:
 
     def __init__(self):
         self.enviados: list[dict] = []
+        self.copias: list[dict] = []
         self.ediciones: list[dict] = []
         self.callbacks: list[dict] = []
         self.escribiendo: list[int] = []
@@ -83,6 +84,14 @@ class TelegramFalso:
              "teclado": teclado, "silencioso": silencioso}
         )
         return 1000 + len(self.enviados)
+
+    def copiar(self, chat_id, de_chat_id, message_id, *, silencioso=False):
+        """copyMessage: va en `copias` (no en `enviados`, que son los textos)."""
+        if self.falla_enviar is not None:
+            raise self.falla_enviar
+        self.copias.append({"chat_id": chat_id, "de_chat_id": de_chat_id, "message_id": message_id,
+                            "silencioso": silencioso, "antes_de": len(self.enviados)})
+        return 5000 + len(self.copias)
 
     def editar(self, chat_id, message_id, texto, botones=None):
         self.ediciones.append({"chat_id": chat_id, "message_id": message_id, "texto": texto})

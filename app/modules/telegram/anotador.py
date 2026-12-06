@@ -55,6 +55,7 @@ from app.modules.telegram.decision import (
     SENTIDO_SI,
     VALOR_MAXIMO,
     Anotar,
+    GastoParaDecidir,
     Decision,
     EntradaDecision,
     FinDeViaje,
@@ -67,7 +68,9 @@ from app.modules.telegram.decision import (
     Responder,
     Topes,
     ViajeCandidato,
+    _fiados,
     decidir,
+    lectura_desde,
     palabras_de,
     palabras_fuera_de_cifras,
     registrar_respuesta,
@@ -79,6 +82,7 @@ from app.modules.telegram.models import (
     CLASE_FOTO,
     CLASE_TEXTO,
     MOTIVO_ERA_EL_MISMO,
+    MOTIVO_FIADO_O_PAGO_OTRO,
     MOTIVO_REGLA_SERVICIO,
     MOTIVO_RESPONDIO_NO,
     MOTIVOS_GUARDADOS,
@@ -103,19 +107,24 @@ from app.modules.telegram.montos import montos_en_texto
 from app.modules.telegram.vinculos_service import (
     bot_bloqueado,
     contexto_conductor,
+    contexto_de_usuario,
     suscripcion_bloqueada,
     usuario_con_acceso,
     viajes_de,
     viajes_en_curso_de,
 )
 from app.modules.transporte.models import (
+    CATEGORIA_VIATICOS,
     ESTADO_VIAJE_EN_CURSO,
     ESTADO_VIAJE_FINALIZADO,
     ORIGEN_GASTO_TELEGRAM,
+    PAGADOR_PROVEEDOR,
     VehiculoGasto,
     Viaje,
     ViajeViatico,
 )
+from app.modules.transporte.schemas import ViajeGastoCreate
+from app.modules.transporte.service import VehiculoGastoService
 from app.modules.transporte.viaticos_schemas import ViaticoGastoCreate, ViaticoGastoUpdate
 from app.modules.transporte.viaticos_service import ViaticosService
 from app.utils.files import borrar_subida
@@ -135,8 +144,24 @@ MAX_LARGO_BOTON = 48  # lo que cabe en un botón de Telegram sin que se corte fe
 # Un segundo gasto sin viaje del mismo conductor dentro de estas horas le llega al dueño
 # sin sonido: ya sabe que tiene que crear el viaje (U4).
 HORAS_REENVIO_SIN_SONIDO = 6
+# En `respuestas` del mensaje: los gastos que el dueño anotó con [Anotar fiado en #12].
+RESPUESTA_FIADO_ANOTADO = "fiado_anotado"
+# La categoría de Lactis de un gasto fiado según lo que leyó la IA. Comida y hospedaje van
+# como viáticos (Lactis los muestra aparte: no salieron de la plata del conductor).
+CATEGORIA_DEL_FIADO = {
+    "combustible": "combustible",
+    "peaje": "peajes",
+    "parqueadero": "parqueadero",
+    "cargue_descargue": "cargue_descargue",
+    "lavada": "lavada",
+    "multa": "multa",
+    "comida": CATEGORIA_VIATICOS,
+    "hospedaje": CATEGORIA_VIATICOS,
+}
 # Quien puede tocar [Anotar en #12] (U0): los demás reciben el aviso sin esos botones.
 ACCIONES_ANOTAR = ("crear", "editar")
+# [Anotar fiado en #12] crea un gasto nuevo: solo quien puede crear en transporte.
+ACCIONES_ANOTAR_FIADO = ("crear",)
 CLAVE_CAMBIO = "cambio"
 
 _EXTENSIONES = {
@@ -492,14 +517,27 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
     )
     if fiados:
         # Lo fiado del mismo mensaje lo tiene que anotar el dueño: aviso con sonido (U4).
-        fiado = textos.aviso_dueno_fiados_aparte(
-            vinculo.conductor_nombre, fiados, mensaje.clase, mensaje.texto, mensaje.transcripcion
-        )
+        # Si todo es fiado y con valor, con un botón para anotarlo en este mismo viaje.
+        botones = _botones_fiado(mensaje, [viaje]) if fiados_para_anotar(mensaje.lectura) else None
+
+        def fiado(con_boton: bool) -> str:
+            return textos.aviso_dueno_fiados_aparte(
+                vinculo.conductor_nombre, fiados, mensaje.clase, mensaje.texto, mensaje.transcripcion,
+                con_boton_fiado=con_boton,
+            )
+
         avisos.agregar(
             mensaje,
-            avisos.avisos_de_accion(db, vinculo.empresa_id, fiado, excluir_telegram_user_id=vinculo.telegram_user_id),
+            avisos.avisos_de_accion(
+                db, vinculo.empresa_id, fiado(botones is not None), botones=botones,
+                excluir_telegram_user_id=vinculo.telegram_user_id,
+                botones_si_puede=ACCIONES_ANOTAR_FIADO, texto_sin_botones=fiado(False),
+                copiar_de=_copia_del_mensaje(mensaje), clave=avisos.CLAVE_AVISO_FIADO,
+            ),
         )
-        avisos.notificar_usuarios(db, vinculo.empresa_id, fiado, f"tg:{mensaje.id}:fiado", autor_id=vinculo.id)
+        avisos.notificar_usuarios(
+            db, vinculo.empresa_id, fiado(False), f"tg:{mensaje.id}:fiado", autor_id=vinculo.id
+        )
 
 
 def _cerrar_guardados_de_la_misma_foto(db: Session, caso: Caso) -> None:
@@ -640,6 +678,7 @@ def _reenviar(db: Session, caso: Caso, decision: Reenviar, detalle: str | None =
     if decision.viaje is not None:
         mensaje.viaje_id = decision.viaje.id
     guardado = decision.motivo in MOTIVOS_GUARDADOS
+    fiado = decision.motivo == MOTIVO_FIADO_O_PAGO_OTRO
     botones = None
     if guardado:
         botones = [
@@ -649,13 +688,17 @@ def _reenviar(db: Session, caso: Caso, decision: Reenviar, detalle: str | None =
             }]
             for v in _viajes_en_curso_de_la_empresa(db, vinculo.empresa_id)
         ] or None
+    elif fiado and fiados_para_anotar(mensaje.lectura):
+        propios = viajes_en_curso_de(db, vinculo)[:MAX_BOTONES_VIAJE_DUENO]
+        botones = _botones_fiado(mensaje, propios or _viajes_en_curso_de_la_empresa(db, vinculo.empresa_id))
 
     def texto(con_botones: bool) -> str:
         return textos.aviso_dueno_reenvio(
             vinculo.conductor_nombre, decision.motivo, mensaje.clase, mensaje.texto, mensaje.transcripcion,
             conductor_nombre=vinculo.conductor_nombre, detalle=detalle or decision.detalle,
             viaje_numero=decision.viaje.numero if decision.viaje is not None else None,
-            con_botones_de_viaje=con_botones,
+            con_botones_de_viaje=con_botones and guardado,
+            con_boton_fiado=con_botones and fiado,
         )
 
     sin_botones = texto(False)
@@ -667,13 +710,51 @@ def _reenviar(db: Session, caso: Caso, decision: Reenviar, detalle: str | None =
             *avisos.avisos_de_accion(
                 db, vinculo.empresa_id, texto(botones is not None), botones=botones,
                 excluir_telegram_user_id=vinculo.telegram_user_id,
-                botones_si_puede=ACCIONES_ANOTAR, texto_sin_botones=sin_botones,
-                silencioso=silencioso,
+                botones_si_puede=ACCIONES_ANOTAR_FIADO if fiado else ACCIONES_ANOTAR,
+                texto_sin_botones=sin_botones, silencioso=silencioso,
+                copiar_de=_copia_del_mensaje(mensaje),
+                clave=avisos.CLAVE_AVISO_FIADO if fiado else avisos.CLAVE_AVISO,
             ),
         ],
     )
     # En la campanita de Lactis no hay botones.
     avisos.notificar_usuarios(db, vinculo.empresa_id, sin_botones, f"tg:{mensaje.id}", autor_id=vinculo.id)
+
+
+def _copia_del_mensaje(mensaje: TelegramMensaje) -> tuple[int, int] | None:
+    """La foto, el PDF o la nota de voz del conductor van copiados al dueño antes del aviso:
+    sin eso el aviso decía «foto del recibo» y el dueño no la veía. El texto no hace falta:
+    el aviso ya lo cita."""
+    if mensaje.clase == CLASE_TEXTO:
+        return None
+    return mensaje.chat_id, mensaje.telegram_message_id
+
+
+def fiados_para_anotar(lectura: Any) -> list[GastoParaDecidir] | None:
+    """Los gastos que el dueño puede anotar con [Anotar fiado en #12]: todos los que se le
+    pasaron, si TODOS quedaron fiados y tienen valor. «Lo pagó otra persona» no: no se
+    sabe quién ni si se le debe. Sin valor tampoco: el bot no inventa la cifra."""
+    lec = lectura_desde(lectura or {})
+    indices = sorted(_fiados(lec))
+    if not indices:
+        return None
+    por_gasto = any(g.forma_pago not in ("", "no_dice") for g in lec.gastos)
+    gastos = [lec.gastos[i] for i in indices]
+    for g in gastos:
+        forma = g.forma_pago if por_gasto else lec.forma_pago
+        if forma != "fiado" or not g.valor_cop or not 0 < g.valor_cop <= VALOR_MAXIMO:
+            return None
+    return gastos
+
+
+def _botones_fiado(mensaje: TelegramMensaje, viajes: Sequence[Viaje]) -> list[list[dict]] | None:
+    return [
+        [{
+            "text": textos.recortar(textos.boton_anotar_fiado(v.numero, v.destino), MAX_LARGO_BOTON),
+            "callback_data": f"{avisos.PREFIJO_ANOTAR_FIADO}:{mensaje.id.hex}:{corto(v.id)}",
+        }]
+        for v in viajes[:MAX_BOTONES_VIAJE_DUENO]
+    ] or None
 
 
 def _fin_de_viaje(db: Session, caso: Caso, decision: FinDeViaje) -> None:
@@ -1439,6 +1520,128 @@ def anotar_en_viaje_por_dueno(db: Session, cliente: Any, cb: Any) -> Resultado:
     return Resultado()
 
 
+def _dueno_del_toque(db: Session, telegram_user_id: int, empresa_id: uuid.UUID):
+    """El usuario de Lactis detrás del Telegram que tocó el botón (vínculo de dueño activo
+    en ESA empresa), o None."""
+    from app.modules.usuarios.models import Usuario
+
+    dueno = db.scalars(
+        select(TelegramVinculo).where(
+            TelegramVinculo.tipo == VINCULO_USUARIO,
+            TelegramVinculo.telegram_user_id == telegram_user_id,
+            TelegramVinculo.empresa_id == empresa_id,
+            TelegramVinculo.deleted_at.is_(None),
+            TelegramVinculo.estado == VINCULO_ACTIVO,
+        )
+    ).first()
+    return db.get(Usuario, dueno.usuario_id) if dueno is not None else None
+
+
+def _fecha_del_fiado(g: GastoParaDecidir, fecha_mensaje: date) -> date:
+    """La que leyó la IA si es de antes del mensaje; si no, la del mensaje."""
+    return g.fecha if g.fecha is not None and g.fecha <= fecha_mensaje else fecha_mensaje
+
+
+def anotar_fiado_por_dueno(db: Session, cliente: Any, cb: Any) -> Resultado:
+    """[Anotar fiado en #12] del aviso de un fiado: el dueño (con permiso de crear en
+    transporte) lo anota en ese viaje como gasto fiado, es decir como deuda con quien lo
+    fió (pagado_por='proveedor'). El bot no sabe quién fió: queda «Proveedor en <lugar>»
+    y el aviso le pide al dueño cambiar el nombre en Lactis. No va por los
+    viáticos: el conductor no puso esa plata, así que no le cambia lo que le queda.
+
+    Queda a nombre del dueño (su contexto real) y SIN el mensaje de Telegram en el gasto:
+    así el «Deshacer» y las correcciones del conductor, que van por mensaje, no lo tocan.
+    La foto del recibo va de soporte. Un segundo toque (o el de otro dueño) no lo anota
+    dos veces."""
+    try:
+        mensaje_id = uuid.UUID(hex=cb.partes[1])
+        viaje_id = de_corto(cb.partes[2])
+    except (IndexError, ValueError):
+        return Resultado(textos.ya_quedo_resuelto())
+    previo = db.get(TelegramMensaje, mensaje_id)
+    if previo is None:
+        return Resultado(textos.ya_quedo_resuelto())
+    usuario = _dueno_del_toque(db, cb.telegram_user_id, previo.empresa_id)
+    if not usuario_con_acceso(usuario, previo.empresa_id, "crear"):
+        return Resultado(textos.no_puede_anotar(), alerta=True)
+    if bot_bloqueado(db, previo.empresa_id):
+        return Resultado(textos.no_puedo_anotar_ahora(), alerta=True)
+    archivo, archivo_tipo = _archivo_de(cliente, previo.archivo_file_id)
+    db.commit()
+
+    escritos: list[str] = []
+    try:
+        mensaje = _tomar_mensaje(db, mensaje_id)
+        fiados = fiados_para_anotar(mensaje.lectura) if mensaje is not None else None
+        if mensaje is None or not fiados or (mensaje.respuestas or {}).get(RESPUESTA_FIADO_ANOTADO):
+            db.rollback()
+            return Resultado(textos.ya_quedo_resuelto())
+        viaje = db.scalars(
+            select(Viaje).where(
+                Viaje.id == viaje_id, Viaje.empresa_id == mensaje.empresa_id, Viaje.deleted_at.is_(None)
+            )
+        ).first()
+        if viaje is None:
+            db.rollback()
+            return Resultado(textos.ya_quedo_resuelto())
+        servicio = VehiculoGastoService(db, contexto_de_usuario(usuario, mensaje.empresa_id))
+        fecha_mensaje = _fecha_colombia(mensaje.fecha_mensaje)
+        creados, proveedores = [], []
+        for g in fiados:
+            proveedor = textos.proveedor_del_fiado(g.lugar)
+            creados.append(
+                servicio.crear_en_viaje(
+                    viaje.id,
+                    ViajeGastoCreate(
+                        fecha=_fecha_del_fiado(g, fecha_mensaje),
+                        categoria=CATEGORIA_DEL_FIADO.get(g.categoria, "otros"),
+                        concepto=textos.concepto_del_gasto(g.categoria, g.concepto, None),
+                        valor=Decimal(g.valor_cop),
+                        pagado_por=PAGADOR_PROVEEDOR,
+                        pagado_por_nombre=proveedor,
+                    ),
+                )
+            )
+            proveedores.append(proveedor)
+        extension = _EXTENSIONES.get(archivo_tipo or "") if archivo is not None else None
+        if extension is not None:
+            for gasto in creados:
+                try:
+                    with db.begin_nested():
+                        servicio.guardar_foto(
+                            gasto, UploadFile(file=io.BytesIO(archivo), filename=f"recibo{extension}")
+                        )
+                except (OSError, AppException) as exc:
+                    # Sin la foto, el fiado queda anotado igual.
+                    logger.warning("Telegram: no se pudo guardar la foto del fiado (%s)", type(exc).__name__)
+                    break
+                if gasto.adjunto_url:
+                    escritos.append(gasto.adjunto_url)
+        mensaje.respuestas = {
+            **(mensaje.respuestas or {}), RESPUESTA_FIADO_ANOTADO: [g.id.hex for g in creados],
+        }
+        quien = usuario.nombre_completo
+        ediciones = avisos.marcar_entradas(
+            mensaje, lambda t: textos.marca_fiado_anotado(t, viaje.numero, quien, proveedores),
+            solo_rol=avisos.ROL_DUENO, claves=(avisos.CLAVE_AVISO_FIADO,),
+        )
+        db.commit()
+    except ERRORES_DEL_SERVICIO as exc:
+        # Lactis no lo dejó anotar en ESE viaje (finalizado, anulado…): no se toca nada y
+        # el botón sigue ahí para otro viaje. Solo el dueño se entera.
+        db.rollback()
+        for ruta in escritos:
+            borrar_subida(ruta)
+        return Resultado(textos.no_lo_pude_anotar(exc.detail), alerta=True)
+    except Exception:
+        db.rollback()
+        for ruta in escritos:
+            borrar_subida(ruta)
+        raise
+    avisos.aplicar_ediciones(cliente, ediciones)
+    return Resultado()
+
+
 # ================================================================ callbacks
 def atender_callback(db: Session, cliente: Any, cb: Any) -> Resultado:
     """Los botones de plata: dz/dz2 (Deshacer en dos toques, A6), pq (respuesta, A5) y
@@ -1463,6 +1666,8 @@ def atender_callback(db: Session, cliente: Any, cb: Any) -> Resultado:
         )
     if cb.prefijo == avisos.PREFIJO_ANOTAR_EN_VIAJE:
         return anotar_en_viaje_por_dueno(db, cliente, cb)
+    if cb.prefijo == avisos.PREFIJO_ANOTAR_FIADO:
+        return anotar_fiado_por_dueno(db, cliente, cb)
     if cb.prefijo == barrido.PREFIJO_GASTOS_SIN_ANOTAR:
         # U7: «¿Los anoto ahí?» que el barrido le hizo al conductor.
         return barrido.atender_gastos_sin_anotar(db, cliente, cb)

@@ -278,6 +278,22 @@ class TelegramClient:
         resultado = self._llamar("sendMessage", datos)
         return int(resultado["message_id"])
 
+    def copiar(
+        self,
+        chat_id: int,
+        de_chat_id: int,
+        message_id: int,
+        *,
+        silencioso: bool = False,
+    ) -> int:
+        """copyMessage: el mismo mensaje (la foto del recibo con su texto, el PDF, la nota
+        de voz) en otro chat, sin el «Reenviado de». Devuelve el message_id de la copia."""
+        datos: dict[str, Any] = {"chat_id": chat_id, "from_chat_id": de_chat_id, "message_id": message_id}
+        if silencioso:
+            datos["disable_notification"] = True
+        resultado = self._llamar("copyMessage", datos)
+        return int(resultado["message_id"])
+
     def enviar_voz(
         self,
         chat_id: int,
