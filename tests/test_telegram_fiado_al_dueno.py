@@ -228,3 +228,53 @@ def test_en_un_viaje_finalizado_no_lo_anota_y_lo_dice(escenario, db_session, bot
     assert gastos_vigentes(db_session) == []
     db_session.expire_all()
     assert not (db_session.scalars(select(TelegramMensaje)).one().respuestas or {}).get("fiado_anotado")
+
+
+# ============================================ el dueño que maneja (o prueba) su propio camión
+@pytest.fixture()
+def dueno_que_maneja(client, base_datos, db_session, bot, lector):
+    """El mismo Telegram es conductor y dueño (admin) de la empresa: el aviso de dueño no
+    se le manda a él mismo (lo mandó él)."""
+    vincular_conductor(db_session, base_datos["empresa_a"])
+    vincular_dueno(db_session, base_datos["empresa_a"], base_datos["admin_a"], telegram_user_id=PEDRO_TG)
+    return viaje_con_viaticos(client, auth_headers(client, "admin.a"), "100000")
+
+
+def test_el_dueno_que_manda_su_fiado_recibe_el_boton_en_la_respuesta(dueno_que_maneja, db_session, bot, lector, disco):
+    viaje = dueno_que_maneja
+    bot.archivos["F1"] = JPEG
+    lee(lector, (335006, "combustible", "diésel", "EDS La Esperanza", "fiado"))
+    llega(foto(caption="Se queda debiendo"))
+
+    assert bot.copias == []  # su propia foto no se le copia
+    (respuesta,) = [e for e in bot.enviados if e["chat_id"] == PEDRO_TG]
+    assert respuesta["texto"] == textos.fiado_lo_anota_usted()
+    (boton,) = respuesta["botones"][0]
+    assert boton["text"] == textos.boton_anotar_fiado(viaje["numero"], viaje["destino"])
+
+    llega(toque(PEDRO_TG, boton["callback_data"], message_id=aviso_id(bot, respuesta)))
+    (gasto,) = gastos_vigentes(db_session)
+    assert (gasto.pagado_por, gasto.pagado_por_nombre) == (PAGADOR_PROVEEDOR, "Proveedor en EDS La Esperanza")
+    assert bot.ediciones[-1]["message_id"] == aviso_id(bot, respuesta)
+    assert "lo anotó como fiado en el viaje" in bot.ediciones[-1]["texto"]
+
+
+def test_el_dueno_que_manda_un_mezclado_recibe_el_boton_del_fiado(dueno_que_maneja, db_session, bot, lector, disco):
+    lee(lector, (15000, "comida", "almuerzo", None, "no_dice"),
+        (800000, "combustible", "ACPM", "Terpel", "fiado"))
+    llega(mensaje(PEDRO_TG, "almuerzo 15 mil y el ACPM 800 mil quedó fiado en la Terpel"))
+
+    confirmacion, propio = [e for e in bot.enviados if e["chat_id"] == PEDRO_TG]
+    assert textos.fiados_aparte([("ACPM", 800000)], usted_anota=True) in confirmacion["texto"]
+    assert propio["texto"] == textos.fiado_lo_anota_usted()
+    (boton,) = propio["botones"][0]
+    llega(toque(PEDRO_TG, boton["callback_data"], message_id=aviso_id(bot, propio)))
+    assert len(gastos_vigentes(db_session)) == 2
+    assert bot.ediciones[-1]["message_id"] == aviso_id(bot, propio)
+
+
+def test_el_conductor_que_no_es_dueno_sigue_sin_boton(escenario, db_session, bot, lector, disco):
+    lee(lector, (80000, "peaje", "peaje", None, "fiado"))
+    llega(mensaje(PEDRO_TG, "peaje 80 mil quedó debiendo"))
+    (respuesta,) = [e for e in bot.enviados if e["chat_id"] == PEDRO_TG]
+    assert respuesta["texto"] == textos.fiado_o_pago_otro() and not respuesta["botones"]

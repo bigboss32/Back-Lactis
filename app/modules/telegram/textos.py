@@ -902,14 +902,29 @@ def fiado_o_pago_otro() -> str:
     )
 
 
+def fiado_lo_anota_usted() -> str:
+    """Al dueño que manda su propio fiado (maneja su camión, o prueba el bot): el aviso de
+    dueño no se le manda a quien lo mandó, así que el botón le va en la respuesta."""
+    return (
+        "Quedó fiado: no lo anoto en los viáticos. Como usted también es dueño, toque el "
+        "viaje y lo anoto en Lactis como deuda con quien lo fió."
+    )
+
+
 def _lista_fiados(fiados: Sequence[tuple[str, Plata | None]]) -> str:
     partes = [f"{c or 'gasto'} {pesos(v)}" if v else (c or "gasto") for c, v in fiados]
     return ", ".join(partes)
 
 
-def fiados_aparte(fiados: Sequence[tuple[str, Plata | None]]) -> str:
+def fiados_aparte(fiados: Sequence[tuple[str, Plata | None]], *, usted_anota: bool = False) -> str:
     """Debajo de la confirmación cuando el mismo mensaje traía algo fiado o que pagó otro:
-    eso no se anotó, se le pasó al dueño."""
+    eso no se anotó, se le pasó al dueño. `usted_anota`: quien lo mandó también es dueño y
+    el botón para anotarlo como fiado le llega en el mensaje siguiente."""
+    if usted_anota:
+        return (
+            f"No anoté {_lista_fiados(fiados)} en los viáticos: quedó fiado. Como usted también "
+            "es dueño, abajo le dejo el botón para anotarlo en Lactis como fiado."
+        )
     return (
         f"No anoté {_lista_fiados(fiados)}: quedó fiado o lo pagó otra persona. Eso lo "
         "anota el dueño en Lactis; ya le mandé su mensaje."

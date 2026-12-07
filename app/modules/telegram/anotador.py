@@ -490,8 +490,13 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
         viaje_numero=viaje.numero if nombrar else None, foto_no_guardada=foto_no_guardada,
     )
     fiados = [(f.concepto, f.valor_cop) for f in decision.fiados]
+    # Si todo lo fiado tiene valor, un botón para anotarlo en este mismo viaje.
+    botones_fiado = (
+        _botones_fiado(mensaje, [viaje]) if fiados and fiados_para_anotar(mensaje.lectura) else None
+    )
+    usted_anota = botones_fiado is not None and _quien_manda_anota_fiados(db, vinculo)
     if fiados:
-        confirmacion += "\n" + textos.fiados_aparte(fiados)
+        confirmacion += "\n" + textos.fiados_aparte(fiados, usted_anota=usted_anota)
     aviso = textos.aviso_dueno_anotado(
         vinculo.conductor_nombre, viaje.numero, gastos_txt, saldo, caso.fecha_mensaje,
         mensaje.clase, mensaje.texto, mensaje.transcripcion,
@@ -517,8 +522,7 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
     )
     if fiados:
         # Lo fiado del mismo mensaje lo tiene que anotar el dueño: aviso con sonido (U4).
-        # Si todo es fiado y con valor, con un botón para anotarlo en este mismo viaje.
-        botones = _botones_fiado(mensaje, [viaje]) if fiados_para_anotar(mensaje.lectura) else None
+        botones = botones_fiado
 
         def fiado(con_boton: bool) -> str:
             return textos.aviso_dueno_fiados_aparte(
@@ -526,14 +530,22 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
                 con_boton_fiado=con_boton,
             )
 
+        propio = (
+            [_al_conductor(caso, textos.fiado_lo_anota_usted(), clave=avisos.CLAVE_AVISO_FIADO,
+                           botones=botones)]
+            if usted_anota else []
+        )
         avisos.agregar(
             mensaje,
-            avisos.avisos_de_accion(
-                db, vinculo.empresa_id, fiado(botones is not None), botones=botones,
-                excluir_telegram_user_id=vinculo.telegram_user_id,
-                botones_si_puede=ACCIONES_ANOTAR_FIADO, texto_sin_botones=fiado(False),
-                copiar_de=_copia_del_mensaje(mensaje), clave=avisos.CLAVE_AVISO_FIADO,
-            ),
+            [
+                *propio,
+                *avisos.avisos_de_accion(
+                    db, vinculo.empresa_id, fiado(botones is not None), botones=botones,
+                    excluir_telegram_user_id=vinculo.telegram_user_id,
+                    botones_si_puede=ACCIONES_ANOTAR_FIADO, texto_sin_botones=fiado(False),
+                    copiar_de=_copia_del_mensaje(mensaje), clave=avisos.CLAVE_AVISO_FIADO,
+                ),
+            ],
         )
         avisos.notificar_usuarios(
             db, vinculo.empresa_id, fiado(False), f"tg:{mensaje.id}:fiado", autor_id=vinculo.id
@@ -703,10 +715,15 @@ def _reenviar(db: Session, caso: Caso, decision: Reenviar, detalle: str | None =
 
     sin_botones = texto(False)
     silencioso = guardado and _reenvio_reciente(db, mensaje, vinculo)
+    respuesta = _al_conductor(caso, decision.texto_conductor, clave=avisos.CLAVE_RESPUESTA)
+    if fiado and botones is not None and _quien_manda_anota_fiados(db, vinculo):
+        respuesta = _al_conductor(
+            caso, textos.fiado_lo_anota_usted(), clave=avisos.CLAVE_AVISO_FIADO, botones=botones
+        )
     avisos.agregar(
         mensaje,
         [
-            _al_conductor(caso, decision.texto_conductor, clave=avisos.CLAVE_RESPUESTA),
+            respuesta,
             *avisos.avisos_de_accion(
                 db, vinculo.empresa_id, texto(botones is not None), botones=botones,
                 excluir_telegram_user_id=vinculo.telegram_user_id,
@@ -745,6 +762,14 @@ def fiados_para_anotar(lectura: Any) -> list[GastoParaDecidir] | None:
         if forma != "fiado" or not g.valor_cop or not 0 < g.valor_cop <= VALOR_MAXIMO:
             return None
     return gastos
+
+
+def _quien_manda_anota_fiados(db: Session, vinculo: TelegramVinculo) -> bool:
+    """El que mandó el fiado también es dueño (maneja su propio camión, o prueba el bot):
+    su Telegram tiene vínculo de dueño en la empresa y puede crear en transporte. El aviso
+    de dueño no se le manda a quien mandó el mensaje, así que sin esto nunca veía el botón."""
+    usuario = _dueno_del_toque(db, vinculo.telegram_user_id, vinculo.empresa_id)
+    return any(usuario_con_acceso(usuario, vinculo.empresa_id, a) for a in ACCIONES_ANOTAR_FIADO)
 
 
 def _botones_fiado(mensaje: TelegramMensaje, viajes: Sequence[Viaje]) -> list[list[dict]] | None:
@@ -1623,7 +1648,7 @@ def anotar_fiado_por_dueno(db: Session, cliente: Any, cb: Any) -> Resultado:
         quien = usuario.nombre_completo
         ediciones = avisos.marcar_entradas(
             mensaje, lambda t: textos.marca_fiado_anotado(t, viaje.numero, quien, proveedores),
-            solo_rol=avisos.ROL_DUENO, claves=(avisos.CLAVE_AVISO_FIADO,),
+            claves=(avisos.CLAVE_AVISO_FIADO,),
         )
         db.commit()
     except ERRORES_DEL_SERVICIO as exc:
