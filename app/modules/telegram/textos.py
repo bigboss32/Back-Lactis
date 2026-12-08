@@ -372,6 +372,11 @@ def enlace_ver_en_lactis(front_url: str, viaje_id: uuid.UUID | str) -> str:
     return f"{front_url.rstrip('/')}/transporte/viajes/{viaje_id}/viaticos"
 
 
+def enlace_ver_viaje(front_url: str, viaje_id: uuid.UUID | str) -> str:
+    """La pantalla del viaje, donde están sus fletes."""
+    return f"{front_url.rstrip('/')}/transporte/viajes/{viaje_id}"
+
+
 def comando_de_teclado(texto: str | None) -> str | None:
     """«Cuánto me queda» / «Lo de hoy» del teclado fijo (y /viaticos, /hoy), sin
     importar tildes ni mayúsculas: COMANDO_VIATICOS, COMANDO_HOY o None."""
@@ -1764,3 +1769,275 @@ def viaje_cerrado_conductor(numero: int, saldo: CifrasViaticos, empresa: str) ->
         f"El viaje #{numero} quedó cerrado en Lactis. {_mayuscula_inicial(_cuentas(saldo))}. "
         f"{cierre}"
     )
+
+
+# ======================================================================= fletes
+# El conductor manda el flete («200 cajas de tomate para Don Pedro a 3.000, a crédito»),
+# el bot le pregunta lo que falte y le muestra el resumen con [Anotar] [Corregir]. Nada se
+# guarda hasta que toca [Anotar]: un flete es plata que se cobra y entra en la cartera.
+BOTON_ANOTAR_FLETE = "Anotar"
+BOTON_CORREGIR_FLETE = "Corregir"
+BOTON_IDA = "Ida"
+BOTON_REGRESO = "Regreso"
+BOTON_DE_CONTADO = "De contado (ya pagó)"
+BOTON_A_CREDITO = "A crédito (queda debiendo)"
+BOTON_SI_DE_CONTADO = "Sí, de contado"
+
+
+@dataclass(frozen=True)
+class LineaFleteTxt:
+    """Un producto del flete como se muestra: «200 cajas de tomate a $3.000 la caja:
+    $600.000». `valor` es cantidad × precio redondeado a centavos, igual que en Lactis,
+    y el total del flete es la suma exacta de los `valor`."""
+
+    descripcion: str
+    unidad: str  # kg, caja, bulto, unidad o fijo
+    cantidad: Decimal
+    precio: Plata
+    valor: Plata
+
+
+_UNIDAD_TXT = {
+    "kg": ("kilo", "kilos", "el kilo"),
+    "caja": ("caja", "cajas", "la caja"),
+    "bulto": ("bulto", "bultos", "el bulto"),
+    "unidad": ("unidad", "unidades", "cada una"),
+}
+
+
+def cantidad_txt(cantidad: Decimal | int | float) -> str:
+    """«200», «1.500», «12,5»: punto de miles y coma decimal, sin ceros de sobra."""
+    valor = Decimal(str(cantidad)).quantize(Decimal("0.01"))
+    if valor == valor.to_integral_value():
+        return f"{int(valor):,}".replace(",", ".")
+    texto = f"{valor:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+    return texto.rstrip("0")
+
+
+def linea_flete(linea: LineaFleteTxt) -> str:
+    if linea.unidad not in _UNIDAD_TXT:  # fijo: un valor por todo
+        return f"{linea.descripcion}: {pesos(linea.valor)}"
+    uno, varios, cada = _UNIDAD_TXT[linea.unidad]
+    nombre = uno if Decimal(str(linea.cantidad)) == 1 else varios
+    return (
+        f"{cantidad_txt(linea.cantidad)} {nombre} de {linea.descripcion} a "
+        f"{pesos(linea.precio)} {cada}: {pesos(linea.valor)}"
+    )
+
+
+def _quien_flete(cliente: str | None, ocasional: bool, queso_propio: bool) -> str:
+    if queso_propio:
+        return "Queso de la casa (no se le cobra a nadie)"
+    if ocasional:
+        return f"{cliente} (no está en sus clientes de Lactis)"
+    return cliente or ""
+
+
+def _pago_flete(de_contado: bool) -> str:
+    return "pagado de contado" if de_contado else "a crédito (queda debiendo)"
+
+
+def flete_que_lleva() -> str:
+    """Dijo que lleva un flete pero no qué, o no se entendió."""
+    return (
+        "¿Qué lleva, para quién y a cómo? Por ejemplo: «200 cajas de tomate para Don Pedro "
+        "a 3.000 la caja»."
+    )
+
+
+def flete_uno_por_mensaje() -> str:
+    return (
+        "Ahí vienen fletes de varios clientes. Mándeme uno por mensaje, un cliente a la vez, "
+        "y se los anoto uno por uno. No anoté nada."
+    )
+
+
+def flete_demasiados_productos(maximo: int) -> str:
+    return f"Un flete puede llevar hasta {maximo} productos. Divídalo en dos mensajes. No anoté nada."
+
+
+def flete_sin_viaje() -> str:
+    return (
+        "No tiene un viaje en curso a su nombre, así que no anoté el flete: los fletes van "
+        "en un viaje abierto. Cuando el dueño cree el viaje, mándemelo otra vez."
+    )
+
+
+def flete_no_es_de_sus_viajes() -> str:
+    return "Listo, no lo anoté. Los fletes solo los anoto en un viaje en curso suyo."
+
+
+def flete_viaje_cerrado(numero: int) -> str:
+    return (
+        f"El viaje #{numero} ya no está en curso, así que no anoté el flete. Si es de ese "
+        "viaje, el dueño lo anota en Lactis."
+    )
+
+
+def flete_pregunta_cantidad(descripcion: str, unidad: str) -> str:
+    if unidad in _UNIDAD_TXT:
+        return f"¿Cuántos {_UNIDAD_TXT[unidad][1]} de {descripcion} lleva?".replace(
+            "Cuántos cajas", "Cuántas cajas"
+        ).replace("Cuántos unidades", "Cuántas unidades")
+    return f"¿Cuánto lleva de {descripcion}?"
+
+
+def flete_pregunta_precio(descripcion: str, unidad: str) -> str:
+    """Se contesta con la cifra sola («3.000») o con un mensaje que lo diga."""
+    if unidad in _UNIDAD_TXT:
+        pregunta = f"¿A cómo va {_UNIDAD_TXT[unidad][2]} de {descripcion}?"
+        if unidad == "unidad":
+            pregunta = f"¿A cómo va cada unidad de {descripcion}?"
+    else:
+        pregunta = f"¿Cuánto vale el flete de {descripcion}?"
+    return f"{pregunta} Escríbame el precio, por ejemplo «3.000»."
+
+
+def flete_pregunta_tarifa_queso() -> str:
+    return (
+        "¿A qué tarifa por kilo anoto el queso de la casa? El carro no tiene tarifa base en "
+        "Lactis. Escríbame la tarifa, por ejemplo «1.200»."
+    )
+
+
+def flete_queso_en_kilos() -> str:
+    return "El queso de la casa se anota en kilos, en un solo renglón. Dígame cuántos kilos van."
+
+
+def flete_pregunta_cliente() -> str:
+    return "¿Para quién es la carga? Dígame el nombre del cliente."
+
+
+def pregunta_sentido_flete() -> PreguntaTxt:
+    return PreguntaTxt("¿El flete es de ida o de regreso?", (BOTON_IDA, BOTON_REGRESO))
+
+
+def pregunta_pago_flete(cliente: str) -> PreguntaTxt:
+    return PreguntaTxt(
+        f"¿{cliente} ya pagó el flete o queda debiendo?", (BOTON_DE_CONTADO, BOTON_A_CREDITO)
+    )
+
+
+def pregunta_cliente_flete(nombre: str, clientes: Sequence[str], hay_mas: bool) -> PreguntaTxt:
+    """Varios clientes del directorio se llaman parecido: que escoja. El último botón es
+    para anotarlo con el nombre que dijo, como cliente ocasional (solo de contado)."""
+    texto = f"¿Cuál de sus clientes es «{nombre}»?"
+    if hay_mas:
+        texto += (
+            " Hay más con ese nombre: si no está aquí, mándeme el flete otra vez con el "
+            "nombre completo."
+        )
+    opciones = [recortar(c, 48) for c in clientes] + [recortar(f"Otro: {nombre}", 48)]
+    return PreguntaTxt(texto, opciones)
+
+
+def pregunta_ocasional_a_credito(nombre: str) -> PreguntaTxt:
+    return PreguntaTxt(
+        f"«{nombre}» no está en sus clientes de Lactis, y a crédito solo se anota a un "
+        "cliente de allá. ¿Lo anoto de contado (ya pagó)?",
+        (BOTON_SI_DE_CONTADO, BOTON_NO_LO_ANOTE),
+    )
+
+
+def resumen_flete(
+    viaje_numero: int,
+    destino: str,
+    sentido: str,
+    cliente: str | None,
+    lineas: Sequence[LineaFleteTxt],
+    total: Plata,
+    *,
+    de_contado: bool,
+    ocasional: bool = False,
+    queso_propio: bool = False,
+    tarifa_del_carro: bool = False,
+    cambio: bool = False,
+) -> PreguntaTxt:
+    """Lo que se va a anotar, con [Anotar] [Corregir] [No lo anote]. El total es la suma
+    exacta de los renglones. `cambio`: tocó [Anotar] pero algo cambió desde el resumen
+    que vio (la tarifa del carro, el viaje o el cliente): se le muestra otra vez."""
+    partes = [
+        *(["Algo cambió desde el resumen anterior. Revíselo otra vez:"] if cambio else []),
+        f"Así entendí el flete del viaje #{viaje_numero} ({destino}):",
+        f"{sentido.capitalize()} · {_quien_flete(cliente, ocasional, queso_propio)}",
+        *(f"• {linea_flete(linea)}" for linea in lineas),
+    ]
+    if tarifa_del_carro:
+        partes.append("(a la tarifa por kilo del carro)")
+    if queso_propio:
+        partes.append(f"Total: {pesos(total)}. No es plata que entre: sirve para medir el viaje.")
+    else:
+        partes.append(f"Total: {pesos(total)}, {_pago_flete(de_contado)}.")
+    partes.append("¿Lo anoto?")
+    return PreguntaTxt("\n".join(partes), (BOTON_ANOTAR_FLETE, BOTON_CORREGIR_FLETE, BOTON_NO_LO_ANOTE))
+
+
+def flete_cifra_muy_grande() -> str:
+    return (
+        "Ese flete da una cifra demasiado grande para Lactis. Revise las cantidades y los "
+        "precios y dígame cómo es. No anoté nada."
+    )
+
+
+def deshacer_flete_listo_conductor() -> str:
+    return "Listo, quité el flete. Si estaba mal, mándemelo otra vez."
+
+
+def flete_corregir() -> str:
+    return (
+        "Dígame qué hay que cambiar (por ejemplo «son 250 cajas», «a 3.500» o «es de "
+        "regreso») y le muestro el flete otra vez. No anoté nada."
+    )
+
+
+def confirmacion_flete(
+    viaje_numero: int,
+    sentido: str,
+    cliente: str | None,
+    total: Plata,
+    *,
+    de_contado: bool,
+    queso_propio: bool = False,
+) -> str:
+    """Al quedar anotado. Va con [Deshacer] [Ver en Lactis]."""
+    if queso_propio:
+        return f"Anotado en el viaje #{viaje_numero} ({sentido}): queso de la casa por {pesos(total)}."
+    return (
+        f"Anotado el flete en el viaje #{viaje_numero} ({sentido}): {cliente}, "
+        f"{pesos(total)}, {_pago_flete(de_contado)}."
+    )
+
+
+def aviso_dueno_flete(
+    conductor: str,
+    viaje_numero: int,
+    sentido: str,
+    cliente: str | None,
+    lineas: Sequence[LineaFleteTxt],
+    total: Plata,
+    *,
+    de_contado: bool,
+    ocasional: bool = False,
+    queso_propio: bool = False,
+) -> str:
+    """Aviso SIN sonido al dueño: el conductor anotó un flete. Va con [Deshacer] (si
+    puede eliminar) y [Ver en Lactis]."""
+    partes = [
+        f"{conductor} anotó un flete · viaje #{viaje_numero} ({sentido})",
+        _quien_flete(cliente, ocasional, queso_propio),
+        *(f"• {linea_flete(linea)}" for linea in lineas),
+    ]
+    if queso_propio:
+        partes.append(f"Total: {pesos(total)}")
+    else:
+        partes.append(f"Total: {pesos(total)}, {_pago_flete(de_contado)}")
+    return "\n".join(partes)
+
+
+def aviso_conductor_flete_deshecho(quien: str, viaje_numero: int, cliente: str | None, total: Plata) -> str:
+    de = f" de {cliente}" if cliente else ""
+    return f"{quien} quitó el flete{de} por {pesos(total)} del viaje #{viaje_numero}."
+
+
+def flete_ya_quitado_en_lactis() -> str:
+    return "Ese flete ya lo habían quitado en Lactis."

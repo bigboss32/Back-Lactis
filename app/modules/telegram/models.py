@@ -168,6 +168,10 @@ MOTIVO_BOT_APAGADO = "bot_apagado"
 MOTIVO_VINCULO_INACTIVO = "vinculo_inactivo"
 # Los mensajes que esperan que el dueño (o el conductor, U7) escoja el viaje.
 MOTIVOS_GUARDADOS = (MOTIVO_SIN_VIAJE, MOTIVO_NO_ES_DE_SUS_VIAJES)
+# Fletes por el bot: no se guardan para después (van solo en un viaje en curso).
+MOTIVO_FLETE_SIN_VIAJE = "flete_sin_viaje"
+MOTIVO_FLETE_VIAJE_CERRADO = "flete_viaje_cerrado"
+MOTIVO_VARIOS_FLETES = "varios_fletes"
 
 # Tipos de pregunta (telegram_mensajes.pregunta["tipo"])
 PREGUNTA_FALTA_DATO = "falta_dato"
@@ -183,6 +187,10 @@ PREGUNTA_VIAJE_RECIENTE = "viaje_reciente"
 PREGUNTA_REENVIADO = "reenviado"
 PREGUNTA_GASTOS_SIN_ANOTAR = "gastos_sin_anotar"
 PREGUNTA_CAMBIAR_VALOR = "cambiar_valor"
+PREGUNTA_FLETE_SENTIDO = "flete_sentido"
+PREGUNTA_FLETE_CLIENTE = "flete_cliente"
+PREGUNTA_FLETE_PAGO = "flete_pago"
+PREGUNTA_CONFIRMAR_FLETE = "confirmar_flete"
 
 # La categoría que leyó el modelo (vehiculo_gastos.categoria_leida). Todo gasto del bot
 # va por viáticos con categoría 'viaticos'; esta columna es la que deja analizar en qué

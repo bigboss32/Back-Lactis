@@ -80,6 +80,7 @@ TIPOS_LECTURA = (
     "correccion",
     "consulta_saldo",
     "fin_de_viaje",
+    "flete",
     "otro",
 )
 # Mismo orden que el prompt. La lista de la base es CATEGORIAS_LEIDAS (models.py):
@@ -98,11 +99,16 @@ CATEGORIAS = (
 )
 FORMAS_PAGO = ("el_conductor", "fiado", "lo_pago_otro", "no_dice")
 FALTAS = ("nada", "valor", "que_fue", "ilegible", "varios_valores_confusos")
+# Los fletes (tipo "flete"): carga que el camión le lleva a un cliente y le cobra. Las
+# unidades son las de las líneas de un flete en Lactis (UNIDADES_LINEA de transporte).
+SENTIDOS_FLETE = ("ida", "regreso", "no_dice")
+PAGOS_FLETE = ("contado", "credito", "no_dice")
+UNIDADES_FLETE = ("kg", "caja", "bulto", "unidad", "fijo")
 
 _NULO = {"type": "null"}
 # Escrito a mano y CONSTANTE: un cambio en output_config.format invalida la caché y
 # hace que la API vuelva a compilar la gramática. Cumple los límites de la salida
-# estructurada: cero campos opcionales, 5 anulables, sin minimum/maxLength/oneOf.
+# estructurada: cero campos opcionales, 9 anulables, sin minimum/maxLength/oneOf.
 # Los límites de plata y de cantidad se validan en Python, no aquí.
 ESQUEMA_LECTURA: dict[str, Any] = {
     "type": "object",
@@ -125,12 +131,41 @@ ESQUEMA_LECTURA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
+        "fletes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "cliente": {"anyOf": [{"type": "string"}, _NULO]},
+                    "queso_propio": {"type": "boolean"},
+                    "sentido": {"type": "string", "enum": list(SENTIDOS_FLETE)},
+                    "pago": {"type": "string", "enum": list(PAGOS_FLETE)},
+                    "productos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "descripcion": {"type": "string"},
+                                "unidad": {"type": "string", "enum": list(UNIDADES_FLETE)},
+                                "cantidad": {"anyOf": [{"type": "number"}, _NULO]},
+                                "precio_cop": {"anyOf": [{"type": "integer"}, _NULO]},
+                                "precio_literal": {"anyOf": [{"type": "string"}, _NULO]},
+                            },
+                            "required": ["descripcion", "unidad", "cantidad", "precio_cop", "precio_literal"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["cliente", "queso_propio", "sentido", "pago", "productos"],
+                "additionalProperties": False,
+            },
+        },
         "forma_pago": {"type": "string", "enum": list(FORMAS_PAGO)},
         "falta": {"type": "string", "enum": list(FALTAS)},
         "completa_anterior": {"type": "boolean"},
         "nota": {"anyOf": [{"type": "string"}, _NULO]},
     },
-    "required": ["tipo", "gastos", "forma_pago", "falta", "completa_anterior", "nota"],
+    "required": ["tipo", "gastos", "fletes", "forma_pago", "falta", "completa_anterior", "nota"],
     "additionalProperties": False,
 }
 
@@ -138,7 +173,7 @@ ESQUEMA_LECTURA: dict[str, Any] = {
 # No se le pide «razonamiento» dentro del JSON: el clasificador reasoning_extraction
 # de Opus 5.5 lo rechaza. Para lo dudoso está `nota`, una frase corta.
 SISTEMA_LECTURA = """\
-Usted lee los mensajes que los conductores de un camión de carga de una quesera colombiana le mandan al dueño por Telegram, y saca de ellos los gastos del viaje. Devuelva SOLO el JSON del esquema. Usted no anota nada: el sistema revisa y decide.
+Usted lee los mensajes que los conductores de un camión de carga de una quesera colombiana le mandan al dueño por Telegram, y saca de ellos los gastos del viaje y los fletes que el camión lleva. Devuelva SOLO el JSON del esquema. Usted no anota nada: el sistema revisa y decide.
 
 Qué llega
 - Un mensaje de texto, la transcripción automática de una nota de voz (puede traer errores) o la foto o PDF de un recibo, a veces con un texto.
@@ -160,8 +195,9 @@ tipo
 - "correccion": quiere cambiar o borrar algo que ya mandó.
 - "consulta_saldo": pregunta cuánto le queda o cuánto lleva.
 - "fin_de_viaje": dice que llegó o que terminó el viaje.
+- "flete": cuenta una carga que el camión le lleva a un cliente y le cobra («200 cajas de tomate para Don Pedro a 3.000»), o el queso de la misma quesera que va en el viaje. No es un gasto: es plata que le pagan al camión.
 - "otro": saludo, conversación o algo que no es un gasto.
-Si tipo no es "gastos", gastos = []. Si dice que terminó el viaje y en el mismo mensaje reporta un gasto, tipo = "gastos": el gasto no se puede perder.
+Si tipo no es "gastos", gastos = []. Si tipo no es "flete", fletes = []. Si dice que terminó el viaje y en el mismo mensaje reporta un gasto, tipo = "gastos": el gasto no se puede perder. Lo que el conductor PAGÓ por cargar o descargar (coteros, braceros) es un gasto de cargue_descargue, no un flete.
 
 categoria (la más cercana)
 combustible (ACPM, gasolina, tanqueo), peaje, comida (desayuno, almuerzo, comida, tinto, gaseosa, agua), hospedaje (hotel, residencia, pieza), parqueadero, cargue_descargue (coteros, braceros, ayudantes de cargue), lavada, multa (comparendo), reparacion_en_ruta (despinche, llanta, mecánico, repuesto en carretera), otro.
@@ -184,7 +220,19 @@ falta
 - "ilegible": la foto no se lee o no es un recibo.
 - "varios_valores_confusos": hay cifras y no se sabe cuál es de qué.
 
-completa_anterior: true solo si hay <mensaje_anterior> y este mensaje lo completa (por ejemplo, responde cuánto fue o en qué fue). En ese caso devuelva los gastos de los dos mensajes juntos, ya completos. Si es un gasto nuevo y aparte, false.
+fletes (solo con tipo "flete"; si no, [])
+- Un flete por cliente: si el mensaje trae carga de dos clientes, devuelva dos fletes.
+- cliente: el nombre como lo dice («Don Pedro», «Lácteos La Pradera»); null si no lo dice. En el queso propio, null.
+- queso_propio: true solo si es queso de la misma quesera («el queso de la casa», «de nosotros», «de la empresa») que va en el viaje sin cobrarle a nadie. Va en kilos. Queso de un cliente es un flete normal con queso_propio false.
+- sentido: "ida" si es carga de salida o para allá; "regreso" si es carga de vuelta o de regreso; "no_dice" si no lo aclara.
+- pago: "contado" si ya pagó, pagó en efectivo o es de contado; "credito" si queda debiendo, es a crédito, fiado o paga después; "no_dice" si no lo aclara (lo normal).
+- productos: uno por cada producto. descripcion: qué es, corto y sin cifras («tomate», «queso costeño», «papa pastusa»). unidad: kg (kilos), caja, bulto, unidad (canastillas, piezas, cualquier otra cosa que se cuente) o fijo (un solo valor por todo: «el viaje de Don Pedro vale 500 mil»).
+- cantidad: la cifra dicha («200 cajas» → 200; «una tonelada» → 1000 kg); con unidad fijo, 1; null si no la dice.
+- precio_cop: lo que vale UNA unidad (el kilo, la caja, el bulto), o el valor de todo si la unidad es fijo. Las mismas reglas de plata: «3 mil» = 3000, «3.000» = 3000. Nunca lo calcule ni lo invente: si no dice el precio, null. Si dice el total de un producto y no el precio de cada uno («200 cajas por 600 mil»), ese producto va con unidad fijo, cantidad 1, precio_cop 600000 y descripcion «200 cajas de tomate».
+- precio_literal: la cifra del precio copiada EXACTAMENTE como aparece; null si no hay.
+- Con tipo "flete": forma_pago "no_dice", falta "nada" si cada producto tiene cantidad y precio (en el queso propio basta la cantidad), "valor" si falta alguno.
+
+completa_anterior: true solo si hay <mensaje_anterior> y este mensaje lo completa (por ejemplo, responde cuánto fue o en qué fue). En ese caso devuelva los gastos de los dos mensajes juntos, ya completos. Si el <mensaje_anterior> era un flete y este le da lo que faltaba o lo corrige («a 3 mil la caja», «no, son 250 cajas», «es de regreso»), devuelva el flete completo, con lo de los dos mensajes y lo que corrigió. Si es un gasto nuevo y aparte, false.
 
 nota: una frase corta solo si algo es dudoso (por ejemplo «el total está borroso»); si no, null.
 
@@ -198,10 +246,16 @@ Ejemplos
 «ya llegué a Bogotá, terminé el viaje» → tipo fin_de_viaje, gastos [].
 «almuerzo» → un gasto con valor_cop null; falta «valor».
 «15 mil» → un gasto categoria otro, concepto ""; falta «que_fue».
+«regreso: 200 cajas de tomate para Don Pedro a 3.000, a crédito» → tipo flete, gastos [], fletes: [{cliente «Don Pedro», queso_propio false, sentido regreso, pago credito, productos [{«tomate», caja, 200, 3000, «3.000»}]}], falta nada.
+«a Doña Rosa le llevo 30 bultos de papa y 5 canastillas de huevos» → tipo flete, un flete con dos productos sin precio (precio_cop null); sentido no_dice, pago no_dice; falta «valor».
+«van 800 kilos de queso de la casa» → tipo flete, queso_propio true, cliente null, productos [{«queso», kg, 800, null, null}], falta nada.
+«les pagué 60 mil a los coteros por descargar» → tipo gastos, cargue_descargue: no es un flete.
 """
 
 # --------------------------------------------------------------- espejo Pydantic
-_Tipo = Literal["gastos", "entrega_de_viaticos", "devolucion", "correccion", "consulta_saldo", "fin_de_viaje", "otro"]
+_Tipo = Literal[
+    "gastos", "entrega_de_viaticos", "devolucion", "correccion", "consulta_saldo", "fin_de_viaje", "flete", "otro"
+]
 _Categoria = Literal[
     "combustible",
     "peaje",
@@ -216,6 +270,9 @@ _Categoria = Literal[
 ]
 _FormaPago = Literal["el_conductor", "fiado", "lo_pago_otro", "no_dice"]
 _Falta = Literal["nada", "valor", "que_fue", "ilegible", "varios_valores_confusos"]
+_Sentido = Literal["ida", "regreso", "no_dice"]
+_Pago = Literal["contado", "credito", "no_dice"]
+_Unidad = Literal["kg", "caja", "bulto", "unidad", "fijo"]
 
 
 def _a_minusculas(valor: Any) -> Any:
@@ -260,6 +317,41 @@ class GastoLeido(BaseModel):
         return None
 
 
+class ProductoLeido(BaseModel):
+    """Un producto de un flete. `precio_cop` y `cantidad` NO están confirmados: el
+    conductor los ve en el resumen y toca «Anotar» antes de que se guarde nada."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    descripcion: str
+    unidad: _Unidad
+    cantidad: float | None
+    precio_cop: StrictInt | None
+    precio_literal: str | None
+
+    @field_validator("unidad", mode="before")
+    @classmethod
+    def _unidad_minusculas(cls, valor: Any) -> Any:
+        return _a_minusculas(valor)
+
+
+class FleteLeido(BaseModel):
+    """Un flete tal como lo leyó el modelo (tipo "flete")."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cliente: str | None
+    queso_propio: bool
+    sentido: _Sentido
+    pago: _Pago
+    productos: list[ProductoLeido]
+
+    @field_validator("sentido", "pago", mode="before")
+    @classmethod
+    def _enum_minusculas(cls, valor: Any) -> Any:
+        return _a_minusculas(valor)
+
+
 class LecturaMensaje(BaseModel):
     """Espejo de `ESQUEMA_LECTURA`. `extra="forbid"`: si la API devolviera un campo
     que no está en el esquema, algo cambió y es mejor no anotar con eso."""
@@ -268,6 +360,8 @@ class LecturaMensaje(BaseModel):
 
     tipo: _Tipo
     gastos: list[GastoLeido]
+    # Con valor por defecto: las lecturas guardadas antes de los fletes siguen sirviendo.
+    fletes: list[FleteLeido] = []
     forma_pago: _FormaPago
     falta: _Falta
     completa_anterior: bool

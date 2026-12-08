@@ -38,6 +38,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -55,6 +56,8 @@ from app.modules.telegram.decision import (
     SENTIDO_SI,
     VALOR_MAXIMO,
     Anotar,
+    AnotarFlete,
+    ClienteCandidato,
     GastoParaDecidir,
     Decision,
     EntradaDecision,
@@ -68,8 +71,10 @@ from app.modules.telegram.decision import (
     Responder,
     Topes,
     ViajeCandidato,
+    TIPO_FLETE,
     _fiados,
     decidir,
+    respuestas_del_flete_anterior,
     lectura_desde,
     palabras_de,
     palabras_fuera_de_cifras,
@@ -96,6 +101,8 @@ from app.modules.telegram.models import (
     RESULTADO_REEMPLAZADO,
     RESULTADO_REENVIADO,
     RESULTADO_RESPONDIDO,
+    AVISOS_CADA_GASTO,
+    AVISOS_RESUMEN,
     VINCULO_ACTIVO,
     VINCULO_CONDUCTOR,
     VINCULO_USUARIO,
@@ -113,6 +120,7 @@ from app.modules.telegram.vinculos_service import (
     viajes_de,
     viajes_en_curso_de,
 )
+from app.modules.clientes.models import Cliente
 from app.modules.transporte.models import (
     CATEGORIA_VIATICOS,
     ESTADO_VIAJE_EN_CURSO,
@@ -121,10 +129,15 @@ from app.modules.transporte.models import (
     PAGADOR_PROVEEDOR,
     VehiculoGasto,
     Viaje,
+    ViajeServicio,
     ViajeViatico,
 )
-from app.modules.transporte.schemas import ViajeGastoCreate
-from app.modules.transporte.service import VehiculoGastoService
+from app.modules.transporte.schemas import LineaServicioIn, ViajeGastoCreate, ViajeServicioCreate
+from app.modules.transporte.service import (
+    OBSERVACION_PAGO_DE_CONTADO,
+    VehiculoGastoService,
+    ViajeServicioService,
+)
 from app.modules.transporte.viaticos_schemas import ViaticoGastoCreate, ViaticoGastoUpdate
 from app.modules.transporte.viaticos_service import ViaticosService
 from app.utils.files import borrar_subida
@@ -146,6 +159,9 @@ MAX_LARGO_BOTON = 48  # lo que cabe en un botón de Telegram sin que se corte fe
 HORAS_REENVIO_SIN_SONIDO = 6
 # En `respuestas` del mensaje: los gastos que el dueño anotó con [Anotar fiado en #12].
 RESPUESTA_FIADO_ANOTADO = "fiado_anotado"
+# En `respuestas` del mensaje: el flete (ViajeServicio) que se anotó con [Anotar].
+RESPUESTA_FLETE_ANOTADO = "flete_anotado"
+MAX_CLIENTES_PARA_FLETE = 5000  # el directorio entero de una empresa pequeña
 # La categoría de Lactis de un gasto fiado según lo que leyó la IA. Comida y hospedaje van
 # como viáticos (Lactis los muestra aparte: no salieron de la plata del conductor).
 CATEGORIA_DEL_FIADO = {
@@ -289,6 +305,7 @@ def _candidatos(
                 id=v.id, numero=v.numero, origen=v.origen, destino=v.destino, estado=v.estado,
                 fecha_salida=v.fecha_salida, resumen=textos.Saldo.de_resumen(resumen),
                 fecha_regreso=v.fecha_regreso, fecha_cierre=_fecha_colombia(v.updated_at),
+                tarifa_kilo=v.vehiculo.tarifa_kilo if v.vehiculo is not None else None,
             )
         )
     return candidatos
@@ -382,6 +399,21 @@ def _armar_caso(
     )
 
 
+def _clientes(db: Session, empresa_id: uuid.UUID) -> list[ClienteCandidato]:
+    """El directorio de clientes de la empresa, para reconocer el cliente de un flete."""
+    filas = db.execute(
+        select(Cliente.id, Cliente.nombre)
+        .where(Cliente.empresa_id == empresa_id, Cliente.deleted_at.is_(None))
+        .order_by(Cliente.nombre)
+        .limit(MAX_CLIENTES_PARA_FLETE)
+    ).all()
+    return [ClienteCandidato(id=i, nombre=n) for i, n in filas if n]
+
+
+def _es_flete(mensaje: TelegramMensaje) -> bool:
+    return str((mensaje.lectura or {}).get("tipo") or "").strip().casefold() == TIPO_FLETE
+
+
 def _decidir(db: Session, caso: Caso, *, reenviado: bool | None = None) -> Decision:
     mensaje = caso.mensaje
     fuente = caso.fuente
@@ -402,6 +434,7 @@ def _decidir(db: Session, caso: Caso, *, reenviado: bool | None = None) -> Decis
             topes=Topes.desde_settings(),
             empresa=caso.empresa,
             fecha_gasto=_fecha_colombia(caso.anterior.fecha_mensaje) if caso.anterior is not None else None,
+            clientes=_clientes(db, caso.vinculo.empresa_id) if _es_flete(mensaje) else (),
         )
     )
 
@@ -415,6 +448,8 @@ def _aplicar(db: Session, caso: Caso, decision: Decision) -> None:
         vinculo.pregunta_pendiente_id = None
     if isinstance(decision, Anotar):
         _anotar(db, caso, decision)
+    elif isinstance(decision, AnotarFlete):
+        _anotar_flete(db, caso, decision)
     elif isinstance(decision, Preguntar):
         _preguntar(caso, decision)
     elif isinstance(decision, Reenviar):
@@ -550,6 +585,129 @@ def _anotar(db: Session, caso: Caso, decision: Anotar) -> None:
         avisos.notificar_usuarios(
             db, vinculo.empresa_id, fiado(False), f"tg:{mensaje.id}:fiado", autor_id=vinculo.id
         )
+
+
+def _payload_flete(caso: Caso, decision: AnotarFlete) -> ViajeServicioCreate:
+    """Lo que se le manda a Lactis, igual que si lo hubieran llenado en la pantalla. En
+    observaciones queda de dónde salió (quién y qué mandó)."""
+    observaciones = textos.recortar(
+        f"Por Telegram, {caso.vinculo.conductor_nombre}: {_mensaje_original(caso)}", 500
+    )
+    try:
+        if decision.queso_propio:
+            linea = decision.lineas[0]
+            return ViajeServicioCreate(
+                sentido=decision.sentido, tipo_cobro="por_kilo", es_interno=True,
+                descripcion=linea.descripcion, kilos=linea.cantidad, tarifa_kilo=linea.precio,
+                observaciones=observaciones,
+            )
+        return ViajeServicioCreate(
+            sentido=decision.sentido,
+            cliente_id=decision.cliente_id,
+            cliente_nombre=None if decision.cliente_id else decision.cliente_nombre,
+            lineas=[
+                LineaServicioIn(
+                    descripcion=x.descripcion, unidad=x.unidad, cantidad=x.cantidad,
+                    precio_unitario=x.precio,
+                )
+                for x in decision.lineas
+            ],
+            observaciones=observaciones,
+            pagado_de_contado=decision.de_contado,
+        )
+    except ValidationError as exc:
+        # Una cifra fuera de lo que Lactis acepta (demasiados dígitos): se le dice como
+        # cualquier otra regla del servicio, sin anotar nada.
+        raise BusinessError("Lactis no aceptó uno de los datos del flete: revíselo y mándemelo otra vez") from exc
+
+
+def _anotar_flete(db: Session, caso: Caso, decision: AnotarFlete) -> None:
+    """[Anotar] en el resumen del flete: lo crea en el viaje (con el conductor como autor,
+    como un gasto del bot), le confirma con [Deshacer] [Ver en Lactis] y avisa al dueño."""
+    mensaje, vinculo, viaje = caso.mensaje, caso.vinculo, decision.viaje
+    flete = ViajeServicioService(db, caso.ctx).crear_en_viaje(viaje.id, _payload_flete(caso, decision))
+    mensaje.resultado = RESULTADO_ANOTADO
+    mensaje.motivo = None
+    mensaje.viaje_id = viaje.id
+    mensaje.respuestas = {**(mensaje.respuestas or {}), RESPUESTA_FLETE_ANOTADO: flete.id.hex}
+
+    total = Decimal(flete.valor_total)
+    lineas = [x.txt for x in decision.lineas]
+    confirmacion = textos.confirmacion_flete(
+        viaje.numero, decision.sentido, decision.cliente_nombre, total,
+        de_contado=decision.de_contado, queso_propio=decision.queso_propio,
+    )
+    aviso = textos.aviso_dueno_flete(
+        vinculo.conductor_nombre, viaje.numero, decision.sentido, decision.cliente_nombre, lineas, total,
+        de_contado=decision.de_contado, ocasional=decision.ocasional, queso_propio=decision.queso_propio,
+    )
+    avisos.agregar(
+        mensaje,
+        [
+            _al_conductor(
+                caso, confirmacion, clave=avisos.CLAVE_CONFIRMACION,
+                botones=[[avisos.boton_deshacer(mensaje.id), avisos.boton_ver_viaje(viaje.id)]],
+            ),
+            *avisos.avisos_de_gasto(
+                db, vinculo.empresa_id, aviso, mensaje_id=mensaje.id, viaje_id=viaje.id,
+                excluir_telegram_user_id=vinculo.telegram_user_id,
+                modos=(AVISOS_CADA_GASTO, AVISOS_RESUMEN), ver=avisos.boton_ver_viaje,
+            ),
+        ],
+    )
+
+
+def flete_del_mensaje(db: Session, mensaje: TelegramMensaje) -> ViajeServicio | None:
+    """El flete que anotó este mensaje, si sigue vivo (en Lactis se borra de verdad)."""
+    flete_id = _uuid_hex((mensaje.respuestas or {}).get(RESPUESTA_FLETE_ANOTADO))
+    if flete_id is None:
+        return None
+    flete = db.get(ViajeServicio, flete_id, populate_existing=True)
+    if flete is None or flete.empresa_id != mensaje.empresa_id or flete.deleted_at is not None:
+        return None
+    return flete
+
+
+def es_mensaje_de_flete(mensaje: TelegramMensaje) -> bool:
+    return RESPUESTA_FLETE_ANOTADO in (mensaje.respuestas or {})
+
+
+def _abono_automatico(abono: Any, vinculo_id: uuid.UUID) -> bool:
+    """El abono que crea Lactis solo al anotar un flete de contado (no uno de verdad)."""
+    return abono.observaciones == OBSERVACION_PAGO_DE_CONTADO and abono.created_by == vinculo_id
+
+
+def conductor_no_puede_tocar_flete(
+    db: Session, vinculo: TelegramVinculo, mensaje: TelegramMensaje, flete: ViajeServicio | None,
+    ahora: datetime | None = None,
+) -> bool:
+    """Las mismas reglas del gasto (A6) para un flete: vínculo activo, suscripción al día,
+    ≤48 h, viaje en curso y nadie lo tocó en Lactis (ni le registró un abono)."""
+    ahora = ahora or _ahora()
+    if not _vinculo_vivo(vinculo) or vinculo.id != mensaje.vinculo_id:
+        return True
+    if bot_bloqueado(db, mensaje.empresa_id):
+        return True
+    viaje = db.get(Viaje, mensaje.viaje_id) if mensaje.viaje_id else None
+    if viaje is None or viaje.estado != ESTADO_VIAJE_EN_CURSO or viaje.deleted_at is not None:
+        return True
+    if flete is None:
+        return False  # ya lo quitaron en Lactis: el Deshacer solo lo dice
+    if ahora - _utc(flete.created_at) > timedelta(hours=HORAS_DESHACER_CONDUCTOR):
+        return True
+    if flete.updated_by not in (None, vinculo.id):
+        return True
+    return any(not _abono_automatico(a, vinculo.id) for a in flete.abonos)
+
+
+def quitar_flete(db: Session, ctx: Any, flete: ViajeServicio, vinculo_id: uuid.UUID) -> None:
+    """Quita el flete como lo haría Lactis: primero el abono automático del contado (si
+    lo hay) y después el flete. Si tiene otros abonos, Lactis no deja y el error sube."""
+    servicio = ViajeServicioService(db, ctx)
+    for abono in list(flete.abonos):
+        if _abono_automatico(abono, vinculo_id):
+            servicio.eliminar_abono(flete.id, abono.id)
+    servicio.eliminar_en_viaje(flete.viaje_id, flete.id)
 
 
 def _cerrar_guardados_de_la_misma_foto(db: Session, caso: Caso) -> None:
@@ -917,6 +1075,11 @@ def _continuacion(db: Session, entrante: Any, lectura: dict) -> TelegramMensaje 
     previos = len((anterior.lectura or {}).get("gastos") or [])
     if len(lectura.get("gastos") or []) < previos:
         return None
+    # Igual con un flete a medias: si lo que llegó no es ese flete (un gasto, otra cosa),
+    # se lee aparte y la pregunta del flete sigue abierta. Si no, el flete se perdía
+    # callado (quedaba «reemplazado» por un mensaje sin él).
+    if _es_flete(anterior) and str(lectura.get("tipo") or "").strip().casefold() != TIPO_FLETE:
+        return None
     return anterior
 
 
@@ -1045,6 +1208,11 @@ def atender_mensaje_de_gasto(
             if anterior is not None and anterior.resultado == RESULTADO_PREGUNTA:
                 anterior.resultado = RESULTADO_REEMPLAZADO
                 mensaje.continua_de_id = anterior.id
+                # Un flete a medias: lo contestado con botones (viaje, ida o regreso,
+                # cliente, contado o crédito) no se vuelve a preguntar.
+                siguen = respuestas_del_flete_anterior(anterior.lectura, anterior.respuestas, lectura_dict)
+                if siguen:
+                    mensaje.respuestas = {**(mensaje.respuestas or {}), **siguen}
                 if vinculo.pregunta_pendiente_id == anterior.id:
                     vinculo.pregunta_pendiente_id = None
                 if not mensaje.archivo_unique_id and anterior.archivo_unique_id:

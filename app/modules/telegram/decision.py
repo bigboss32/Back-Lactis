@@ -9,6 +9,7 @@ lo que necesita en una `EntradaDecision` y devuelve UNA de cinco decisiones:
 - `Reenviar`: no se anota y se le manda al dueño (entregas, devoluciones, fiado, sin viaje).
 - `Responder`: no hay nada que anotar (consulta, corrección, «no lo anote», sin gasto).
 - `FinDeViaje`: el conductor dice que terminó el viaje (U9).
+- `AnotarFlete`: el conductor confirmó con [Anotar] el resumen de un flete.
 
 Por qué pura: el anotador la llama DOS veces (A4), una con lo leído y otra dentro de la
 transacción, después del `FOR UPDATE` del vínculo y con datos frescos; y cada respuesta a
@@ -25,15 +26,18 @@ repetirla no cambia nada.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.modules.telegram import montos, textos
+from app.modules.telegram.nombres import clave_conductor, coincide_flexible
 from app.modules.telegram.models import (
     CATEGORIAS_LEIDAS,
     CLASE_DOCUMENTO,
@@ -45,12 +49,16 @@ from app.modules.telegram.models import (
     MOTIVO_ERA_EL_MISMO,
     MOTIVO_FIADO_O_PAGO_OTRO,
     MOTIVO_FIN_DE_VIAJE,
+    MOTIVO_FLETE_SIN_VIAJE,
+    MOTIVO_FLETE_VIAJE_CERRADO,
     MOTIVO_NO_ES_DE_SUS_VIAJES,
     MOTIVO_REENVIADO_AJENO,
     MOTIVO_RESPONDIO_NO,
     MOTIVO_SIN_GASTO,
     MOTIVO_SIN_VIAJE,
+    MOTIVO_VARIOS_FLETES,
     MOTIVO_VIAJE_ANULADO,
+    PREGUNTA_CONFIRMAR_FLETE,
     PREGUNTA_CONFIRMAR_FOTO,
     PREGUNTA_CONFIRMAR_MIL,
     PREGUNTA_CONFIRMAR_VOZ,
@@ -58,6 +66,9 @@ from app.modules.telegram.models import (
     PREGUNTA_ELEGIR_VIAJE,
     PREGUNTA_FALTA_DATO,
     PREGUNTA_FECHA,
+    PREGUNTA_FLETE_CLIENTE,
+    PREGUNTA_FLETE_PAGO,
+    PREGUNTA_FLETE_SENTIDO,
     PREGUNTA_REENVIADO,
     PREGUNTA_VALOR_ALTO,
     PREGUNTA_VALOR_CUAL,
@@ -68,7 +79,7 @@ from app.modules.telegram.models import (
     RESULTADO_REENVIADO,
     RESULTADO_RESPONDIDO,
 )
-from app.modules.telegram.textos import GastoTxt, PreguntaTxt, Saldo, ViajeTxt
+from app.modules.telegram.textos import GastoTxt, LineaFleteTxt, PreguntaTxt, Saldo, ViajeTxt
 from app.modules.transporte.models import (
     ESTADO_VIAJE_ANULADO,
     ESTADO_VIAJE_EN_CURSO,
@@ -86,6 +97,7 @@ TIPO_DEVOLUCION = "devolucion"
 TIPO_CORRECCION = "correccion"
 TIPO_CONSULTA_SALDO = "consulta_saldo"
 TIPO_FIN_DE_VIAJE = "fin_de_viaje"
+TIPO_FLETE = "flete"
 TIPO_OTRO = "otro"
 
 FORMAS_QUE_SE_REENVIAN = ("fiado", "lo_pago_otro")
@@ -109,6 +121,14 @@ RESP_OTRO = "otro"
 RESP_HOY = "hoy"
 RESP_NINGUNO = "ninguno"
 RESP_VARIOS = "varios"  # «son recibos distintos» en una foto con varios valores
+# Fletes: claves «sentido», «cliente», «pago», «precio:{j}» y «flete» (el resumen).
+RESP_IDA = "ida"
+RESP_REGRESO = "regreso"
+RESP_CONTADO = "contado"
+RESP_CREDITO = "credito"
+RESP_OCASIONAL = "ocasional"  # el cliente no es del directorio: va con el nombre que dijo
+RESP_ANOTAR = "anotar"
+RESP_CORREGIR = "corregir"
 
 # Sentido de un botón, para que U3 sepa a cuál equivale un «sí» o un «no» escrito.
 SENTIDO_SI = "si"
@@ -124,6 +144,13 @@ MINUTOS_MISMO_ENVIO = 120  # U10: «me lo mandó dos veces» solo si fue hace me
 MAX_CARACTERES_VOZ = 200  # U14: una nota larga se confirma antes de anotar
 VALOR_MAXIMO = 999_999_999_999  # PlataPositiva: 14 dígitos con 2 decimales
 MAX_PALABRAS_RESPUESTA = 4  # U3: más que eso ya no es una respuesta corta a un botón
+MAX_PRODUCTOS_FLETE = 20  # MAX_LINEAS_SERVICIO de transporte
+MAX_BOTONES_CLIENTE = 4
+MAXIMO_CANTIDAD_FLETE = Decimal("9999999999.99")  # Numeric(12, 2) de las líneas
+MAXIMO_PLATA_FLETE = Decimal("999999999999.99")  # MAXIMO_PLATA de transporte
+MAXIMO_TARIFA_KILO = Decimal("9999999999.99")  # MAXIMO_KILOS de transporte
+LARGO_CLIENTE = 150  # viaje_servicios.cliente_nombre
+CENTAVOS = Decimal("0.01")
 
 # U10: las dos variantes del duplicado ponen el «sí» en botones contrarios; por eso cada
 # botón lleva sus palabras, que pesan más que un «sí» escrito (U3).
@@ -147,12 +174,34 @@ class GastoParaDecidir:
 
 
 @dataclass(frozen=True)
+class ProductoParaDecidir:
+    """Un producto de un flete leído (espejo de `ProductoLeido`)."""
+
+    descripcion: str
+    unidad: str  # kg, caja, bulto, unidad o fijo
+    cantidad: Decimal | None = None
+    precio_cop: int | None = None
+
+
+@dataclass(frozen=True)
+class FleteParaDecidir:
+    """Un flete leído (espejo de `FleteLeido`)."""
+
+    cliente: str | None = None
+    queso_propio: bool = False
+    sentido: str = "no_dice"
+    pago: str = "no_dice"
+    productos: tuple[ProductoParaDecidir, ...] = ()
+
+
+@dataclass(frozen=True)
 class LecturaParaDecidir:
     """Lo que devolvió el modelo (espejo de `LecturaMensaje`). Copia propia para que
     decidir() se pruebe sin el SDK y se llame igual con la lectura guardada en JSON."""
 
     tipo: str
     gastos: tuple[GastoParaDecidir, ...] = ()
+    fletes: tuple[FleteParaDecidir, ...] = ()
     forma_pago: str = "no_dice"
     falta: str = FALTA_NADA
     completa_anterior: bool = False
@@ -203,6 +252,8 @@ class ViajeCandidato:
     # Fecha (hora Colombia) de la última modificación: es la del cierre cuando el viaje
     # finalizado no tiene fecha de regreso (§2.3).
     fecha_cierre: date | None = None
+    # La tarifa base por kilo del vehículo: la del queso de la casa si no dice otra.
+    tarifa_kilo: Decimal | None = None
 
     @property
     def terminado_el(self) -> date | None:
@@ -227,6 +278,14 @@ class GastoVigente:
     # La categoría que leyó la IA (`vehiculo_gastos.categoria_leida`); None si se anotó en
     # Lactis. Dos gastos del mismo valor con categorías distintas no son el mismo.
     categoria: str | None = None
+
+
+@dataclass(frozen=True)
+class ClienteCandidato:
+    """Un cliente del directorio de la empresa, para reconocer «Don Pedro» en un flete."""
+
+    id: uuid.UUID
+    nombre: str
 
 
 @dataclass(frozen=True)
@@ -263,6 +322,8 @@ class EntradaDecision:
     # En una continuación, la fecha del mensaje que se completó: un gasto sin fecha es de
     # ese día, no del día de la respuesta (las 10 p. m. y la respuesta a la 1 a. m.).
     fecha_gasto: date | None = None
+    # Los clientes del directorio (solo hacen falta para un flete).
+    clientes: Sequence[ClienteCandidato] = ()
 
 
 # --------------------------------------------------------------------------- salidas
@@ -399,7 +460,41 @@ class FinDeViaje:
     motivo: str = MOTIVO_FIN_DE_VIAJE
 
 
-Decision = Anotar | Preguntar | Reenviar | Responder | FinDeViaje
+@dataclass(frozen=True)
+class LineaFlete:
+    descripcion: str
+    unidad: str
+    cantidad: Decimal
+    precio: Decimal
+    valor: Decimal  # cantidad × precio redondeado a centavos (igual que Lactis)
+
+    @property
+    def txt(self) -> LineaFleteTxt:
+        return LineaFleteTxt(self.descripcion, self.unidad, self.cantidad, self.precio, self.valor)
+
+
+@dataclass(frozen=True)
+class AnotarFlete:
+    """El conductor tocó [Anotar] en el resumen: el flete va al viaje en curso. Para el
+    queso de la casa (`queso_propio`) hay UNA línea en kilos y no hay cliente ni pago."""
+
+    viaje: ViajeCandidato
+    sentido: str  # ida | regreso
+    lineas: tuple[LineaFlete, ...]
+    cliente_id: uuid.UUID | None = None
+    cliente_nombre: str | None = None
+    ocasional: bool = False
+    de_contado: bool = False
+    queso_propio: bool = False
+    tarifa_del_carro: bool = False
+    resultado: str = RESULTADO_ANOTADO
+
+    @property
+    def total(self) -> Decimal:
+        return sum((linea.valor for linea in self.lineas), Decimal("0"))
+
+
+Decision = Anotar | Preguntar | Reenviar | Responder | FinDeViaje | AnotarFlete
 
 
 # ------------------------------------------------------------------- lectura de entrada
@@ -436,6 +531,42 @@ def _minus(valor: Any, por_defecto: str) -> str:
     return texto or por_defecto
 
 
+def _cantidad(valor: Any) -> Decimal | None:
+    if valor is None or isinstance(valor, bool):
+        return None
+    try:
+        cantidad = Decimal(str(valor))
+    except (InvalidOperation, ValueError):
+        return None
+    return cantidad if cantidad.is_finite() else None
+
+
+def _flete_desde(f: Any) -> FleteParaDecidir:
+    if hasattr(f, "model_dump"):
+        f = f.model_dump(mode="json")
+    productos = []
+    for p in f.get("productos") or ():
+        if hasattr(p, "model_dump"):
+            p = p.model_dump(mode="json")
+        precio = p.get("precio_cop")
+        productos.append(
+            ProductoParaDecidir(
+                descripcion=" ".join(str(p.get("descripcion") or "").split()),
+                unidad=_minus(p.get("unidad"), "unidad"),
+                cantidad=_cantidad(p.get("cantidad")),
+                precio_cop=int(precio) if isinstance(precio, int) and not isinstance(precio, bool) else None,
+            )
+        )
+    cliente = textos.recortar(" ".join(str(f.get("cliente") or "").split()), LARGO_CLIENTE) or None
+    return FleteParaDecidir(
+        cliente=cliente,
+        queso_propio=bool(f.get("queso_propio")),
+        sentido=_minus(f.get("sentido"), "no_dice"),
+        pago=_minus(f.get("pago"), "no_dice"),
+        productos=tuple(productos),
+    )
+
+
 def lectura_desde(lectura: Any) -> LecturaParaDecidir:
     """Convierte la `LecturaMensaje` de Pydantic, el dict guardado en
     `telegram_mensajes.lectura` o una `LecturaParaDecidir` en la forma que usa decidir()."""
@@ -465,6 +596,7 @@ def lectura_desde(lectura: Any) -> LecturaParaDecidir:
     return LecturaParaDecidir(
         tipo=_minus(lectura.get("tipo"), TIPO_OTRO),
         gastos=tuple(gastos),
+        fletes=tuple(_flete_desde(f) for f in lectura.get("fletes") or ()),
         forma_pago=_minus(lectura.get("forma_pago"), "no_dice"),
         falta=_minus(lectura.get("falta"), FALTA_NADA),
         completa_anterior=bool(lectura.get("completa_anterior")),
@@ -631,7 +763,210 @@ class _Motor:
             return Responder(textos.correccion(), consulta=CONSULTA_CORREGIR)
         if tipo == TIPO_FIN_DE_VIAJE:
             return self.paso_fin_de_viaje()
+        if tipo == TIPO_FLETE:
+            return self.paso_flete()
         return Responder(textos.sin_gasto(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_SIN_GASTO)
+
+    # Fletes -------------------------------------------------------------------------------
+    def paso_flete(self) -> Decision:
+        """Un flete, UNA cosa a la vez. Primero lo que se contesta escribiendo (cantidad,
+        precio, cliente: esas respuestas pasan otra vez por la lectura y arman un mensaje
+        nuevo), después los botones (ida o regreso, cuál cliente, contado o crédito) y al
+        final el resumen con [Anotar] [Corregir]. Nada se anota sin [Anotar]."""
+        fletes = [f for f in self.lectura.fletes if f.productos]
+        if not fletes:
+            return self.preguntar(PREGUNTA_FALTA_DATO, textos.flete_que_lleva(), "flete:que")
+        if len(fletes) > 1:
+            return Responder(
+                textos.flete_uno_por_mensaje(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_VARIOS_FLETES
+            )
+        f = fletes[0]
+        if len(f.productos) > MAX_PRODUCTOS_FLETE:
+            return Responder(
+                textos.flete_demasiados_productos(MAX_PRODUCTOS_FLETE),
+                resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_SIN_GASTO,
+            )
+        viaje, paso = self.paso_viaje_flete()
+        if paso is not None:
+            return paso
+        assert viaje is not None
+
+        # Lo que se contesta escribiendo: cliente, cantidades y precios.
+        if not f.queso_propio and not f.cliente:
+            return self.preguntar(PREGUNTA_FALTA_DATO, textos.flete_pregunta_cliente(), "flete:cliente", viaje=viaje)
+        if f.queso_propio and (len(f.productos) != 1 or f.productos[0].unidad != "kg"):
+            return self.preguntar(PREGUNTA_FALTA_DATO, textos.flete_queso_en_kilos(), "flete:queso", viaje=viaje)
+        lineas: list[LineaFlete] = []
+        tarifa_del_carro = False
+        for j, p in enumerate(f.productos):
+            # Lactis pide al menos 2 letras y guarda la cantidad con 2 decimales: el valor
+            # de cada renglón se calcula con la cantidad ya redondeada, como allá.
+            descripcion = textos.recortar(p.descripcion, 120) if len(p.descripcion) >= 2 else "carga"
+            cantidad = Decimal("1") if p.unidad == "fijo" else p.cantidad
+            if cantidad is not None and 0 < cantidad <= MAXIMO_CANTIDAD_FLETE:
+                cantidad = cantidad.quantize(CENTAVOS)
+            if cantidad is None or cantidad <= 0 or cantidad > MAXIMO_CANTIDAD_FLETE:
+                return self.preguntar(
+                    PREGUNTA_FALTA_DATO, textos.flete_pregunta_cantidad(descripcion, p.unidad),
+                    f"cantidad:{j}", viaje=viaje,
+                )
+            precio = self.precio_flete(j, p)
+            if precio is None and f.queso_propio and viaje.tarifa_kilo and viaje.tarifa_kilo > 0:
+                precio, tarifa_del_carro = Decimal(viaje.tarifa_kilo), True
+            if precio is None:
+                texto = (
+                    textos.flete_pregunta_tarifa_queso() if f.queso_propio
+                    else textos.flete_pregunta_precio(descripcion, p.unidad)
+                )
+                return self.preguntar(
+                    PREGUNTA_FALTA_DATO, texto, f"precio:{j}", acepta_cifra=True, viaje=viaje
+                )
+            valor = (cantidad * precio).quantize(CENTAVOS)
+            lineas.append(LineaFlete(descripcion, p.unidad, cantidad, precio, valor))
+        # Los topes de Lactis: un [Anotar] que el servidor siempre rechaza es un defecto.
+        total = sum((x.valor for x in lineas), Decimal("0"))
+        una_en_kilos = len(lineas) == 1 and lineas[0].unidad == "kg"
+        if (
+            total > MAXIMO_PLATA_FLETE
+            or any(x.valor > MAXIMO_PLATA_FLETE for x in lineas)
+            or (una_en_kilos and lineas[0].precio > MAXIMO_TARIFA_KILO)
+        ):
+            return self.preguntar(PREGUNTA_FALTA_DATO, textos.flete_cifra_muy_grande(), "flete:grande", viaje=viaje)
+
+        # Botones.
+        sentido = f.sentido if f.sentido in (RESP_IDA, RESP_REGRESO) else self.resp.get("sentido")
+        if sentido not in (RESP_IDA, RESP_REGRESO):
+            return self.preguntar_txt(
+                PREGUNTA_FLETE_SENTIDO, textos.pregunta_sentido_flete(), "sentido",
+                [(RESP_IDA, SENTIDO_NEUTRO, ("ida",)), (RESP_REGRESO, SENTIDO_NEUTRO, ("regreso", "vuelta"))],
+                viaje=viaje,
+            )
+        cliente: ClienteCandidato | None = None
+        de_contado = False
+        if not f.queso_propio:
+            assert f.cliente is not None
+            cliente, paso = self.paso_cliente_flete(f.cliente, viaje)
+            if paso is not None:
+                return paso
+            nombre = cliente.nombre if cliente is not None else f.cliente
+            # Lo que dice el mensaje gana (una corrección «no, ya pagó» cambia el botón).
+            pago = f.pago if f.pago in (RESP_CONTADO, RESP_CREDITO) else self.resp.get("pago")
+            if pago not in (RESP_CONTADO, RESP_CREDITO):
+                return self.preguntar_txt(
+                    PREGUNTA_FLETE_PAGO, textos.pregunta_pago_flete(nombre), "pago",
+                    [(RESP_CONTADO, SENTIDO_NEUTRO, ("contado", "ya pago", "pagado")),
+                     (RESP_CREDITO, SENTIDO_NEUTRO, ("credito", "queda debiendo", "debe", "fiado"))],
+                    viaje=viaje,
+                )
+            if pago == RESP_CREDITO and cliente is None:
+                # A crédito solo un cliente del directorio (regla de Lactis).
+                ocasional = self.resp.get("ocasional")
+                if ocasional == RESP_NO:
+                    return Responder(textos.no_lo_anote(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_RESPONDIO_NO)
+                if ocasional != RESP_CONTADO:
+                    return self.preguntar_txt(
+                        PREGUNTA_FLETE_PAGO, textos.pregunta_ocasional_a_credito(f.cliente), "ocasional",
+                        [(RESP_CONTADO, SENTIDO_SI, ("contado",)), _NO], viaje=viaje,
+                    )
+                pago = RESP_CONTADO
+            de_contado = pago == RESP_CONTADO
+
+        decision = AnotarFlete(
+            viaje=viaje, sentido=sentido, lineas=tuple(lineas),
+            cliente_id=cliente.id if cliente is not None else None,
+            cliente_nombre=(cliente.nombre if cliente is not None else f.cliente) if not f.queso_propio else None,
+            ocasional=not f.queso_propio and cliente is None,
+            de_contado=de_contado, queso_propio=f.queso_propio, tarifa_del_carro=tarifa_del_carro,
+        )
+        # [Anotar] vale para EXACTAMENTE lo que vio: su huella va en el valor del botón.
+        # Si algo cambió antes del toque (la tarifa del carro, el viaje, el directorio), se
+        # le muestra el resumen otra vez en vez de anotar otra cosa.
+        huella = huella_flete(decision)
+        confirmar = self.resp.get("flete") or ""
+        if confirmar == f"{RESP_ANOTAR}:{huella}":
+            return decision
+        if confirmar == RESP_CORREGIR:
+            return self.preguntar(PREGUNTA_FALTA_DATO, textos.flete_corregir(), "flete:corregir", viaje=viaje)
+        if confirmar == RESP_NO:
+            return Responder(textos.no_lo_anote(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_RESPONDIO_NO)
+        ptxt = textos.resumen_flete(
+            viaje.numero, viaje.destino, sentido, decision.cliente_nombre, [x.txt for x in lineas],
+            decision.total, de_contado=de_contado, ocasional=decision.ocasional,
+            queso_propio=f.queso_propio, tarifa_del_carro=tarifa_del_carro,
+            cambio=confirmar.startswith(f"{RESP_ANOTAR}:"),
+        )
+        return self.preguntar_txt(
+            PREGUNTA_CONFIRMAR_FLETE, ptxt, "flete",
+            [(f"{RESP_ANOTAR}:{huella}", SENTIDO_SI, ("anotar", "anotelo")),
+             (RESP_CORREGIR, SENTIDO_NEUTRO, ("corregir", "cambiar")),
+             _NO],
+            viaje=viaje,
+        )
+
+    def precio_flete(self, j: int, p: ProductoParaDecidir) -> Decimal | None:
+        """El precio que dijo en la respuesta a «¿A cómo va?» (gana) o el leído."""
+        respondido = self.resp.get(f"precio:{j}")
+        if _es_cifra(respondido) and 0 < int(respondido) <= VALOR_MAXIMO:
+            return Decimal(int(respondido))
+        if p.precio_cop is not None and 0 < p.precio_cop <= VALOR_MAXIMO:
+            return Decimal(p.precio_cop)
+        return None
+
+    def paso_viaje_flete(self) -> tuple[ViajeCandidato | None, Decision | None]:
+        """Un flete solo va en un viaje EN CURSO (Lactis no deja tocar los fletes de un
+        viaje cerrado). No se guarda para después como un gasto sin viaje."""
+        en_curso = self.en_curso()
+        if self.resp.get("viaje") in (RESP_NO, RESP_NINGUNO):
+            return None, Responder(
+                textos.flete_no_es_de_sus_viajes() if en_curso else textos.flete_sin_viaje(),
+                resultado=RESULTADO_NO_ANOTADO,
+                motivo=MOTIVO_NO_ES_DE_SUS_VIAJES if en_curso else MOTIVO_FLETE_SIN_VIAJE,
+            )
+        elegido = self.viaje_respondido()
+        if elegido is not None:
+            if elegido.estado != ESTADO_VIAJE_EN_CURSO:
+                return None, Responder(
+                    textos.flete_viaje_cerrado(elegido.numero), resultado=RESULTADO_NO_ANOTADO,
+                    motivo=MOTIVO_FLETE_VIAJE_CERRADO,
+                )
+            return elegido, None
+        if len(en_curso) >= 2:
+            return None, self.pregunta_elegir_viaje(en_curso)
+        if len(en_curso) == 1:
+            return en_curso[0], None
+        return None, Responder(
+            textos.flete_sin_viaje(), resultado=RESULTADO_NO_ANOTADO, motivo=MOTIVO_FLETE_SIN_VIAJE
+        )
+
+    def paso_cliente_flete(
+        self, nombre: str, viaje: ViajeCandidato
+    ) -> tuple[ClienteCandidato | None, Decision | None]:
+        """El cliente del directorio que dijo. Igualito gana; si no, el que empieza igual
+        («Don Pedro» ~ «Pedro Pérez»). Uno solo: ese (el resumen lo muestra y se puede
+        corregir). Varios: que escoja. Ninguno: va con el nombre que dijo (ocasional)."""
+        respondido = self.resp.get("cliente")
+        if respondido == RESP_OCASIONAL:
+            return None, None
+        elegido = next((c for c in self.e.clientes if c.id.hex == respondido), None)
+        if elegido is not None:
+            return elegido, None
+        clave = clave_conductor(nombre)
+        iguales = [c for c in self.e.clientes if clave_conductor(c.nombre) == clave]
+        if len(iguales) == 1:
+            return iguales[0], None
+        # Un nombre que solo se parece («Don Pedro» ~ «Pedro Ramírez») se pregunta aunque
+        # sea uno solo: a crédito, el flete quedaría en la cartera de otro.
+        parecidos = iguales or [c for c in self.e.clientes if coincide_flexible(nombre, c.nombre)]
+        if not parecidos:
+            return None, None
+        parecidos = sorted(parecidos, key=lambda c: clave_conductor(c.nombre))
+        mostrados = parecidos[:MAX_BOTONES_CLIENTE]
+        ptxt = textos.pregunta_cliente_flete(
+            nombre, [c.nombre for c in mostrados], len(parecidos) > MAX_BOTONES_CLIENTE
+        )
+        valores = [(c.id.hex, SENTIDO_NEUTRO, ()) for c in mostrados]
+        valores.append((RESP_OCASIONAL, SENTIDO_NEUTRO, ()))
+        return None, self.preguntar_txt(PREGUNTA_FLETE_CLIENTE, ptxt, "cliente", valores, viaje=viaje)
 
     def paso_fin_de_viaje(self) -> Decision:
         """U9: solo un viaje EN CURSO se puede cerrar; si hay varios, se pregunta cuál."""
@@ -1132,6 +1467,80 @@ class _Motor:
         return Anotar(viaje, quedan, tuple(sorted(self.descartados)), fiados=fiados)
 
 
+def huella_flete(d: AnotarFlete) -> str:
+    """12 caracteres que cambian si cambia cualquier cosa que el resumen mostró."""
+    datos = repr((
+        d.viaje.id.hex, d.sentido, d.cliente_id.hex if d.cliente_id else None, d.cliente_nombre,
+        d.de_contado, d.queso_propio,
+        tuple((x.descripcion, x.unidad, str(x.cantidad), str(x.precio), str(x.valor)) for x in d.lineas),
+    ))
+    return hashlib.sha1(datos.encode("utf-8")).hexdigest()[:12]
+
+
+def _flete_unico(lectura: Any) -> FleteParaDecidir | None:
+    try:
+        lec = lectura_desde(lectura or {})
+    except TypeError:
+        return None
+    fletes = [f for f in lec.fletes if f.productos] if lec.tipo == TIPO_FLETE else []
+    return fletes[0] if len(fletes) == 1 else None
+
+
+def estado_flete_para_leer(lectura: Any, respuestas: Mapping[str, str] | None) -> str | None:
+    """Lo que ya se sabe del flete de un mensaje con una pregunta abierta, en palabras,
+    para que Claude lo junte con la respuesta (el texto original no trae lo que contestó
+    con botones ni el precio que escribió solo). None si no era un flete."""
+    f = _flete_unico(lectura)
+    if f is None:
+        return None
+    resp = respuestas or {}
+    partes = []
+    if f.queso_propio:
+        partes.append("queso de la casa")
+    elif f.cliente:
+        partes.append(f"cliente {f.cliente}")
+    sentido = f.sentido if f.sentido in (RESP_IDA, RESP_REGRESO) else resp.get("sentido")
+    if sentido in (RESP_IDA, RESP_REGRESO):
+        partes.append(f"de {sentido}")
+    pago = f.pago if f.pago in (RESP_CONTADO, RESP_CREDITO) else resp.get("pago")
+    if pago == RESP_CONTADO:
+        partes.append("de contado")
+    elif pago == RESP_CREDITO:
+        partes.append("a crédito")
+    for j, p in enumerate(f.productos):
+        cantidad = "1" if p.unidad == "fijo" else (
+            textos.cantidad_txt(p.cantidad) if p.cantidad and 0 < p.cantidad <= MAXIMO_CANTIDAD_FLETE else "?"
+        )
+        precio = resp.get(f"precio:{j}") if _es_cifra(resp.get(f"precio:{j}")) else p.precio_cop
+        renglon = f"{p.descripcion or 'carga'}: {cantidad} {p.unidad}"
+        if precio:
+            renglon += f" a {precio} pesos" + ("" if p.unidad == "fijo" else f" cada {p.unidad}")
+        partes.append(renglon)
+    return "Flete hasta ahora: " + "; ".join(partes)
+
+
+# Lo que se contestó con botones y sigue valiendo cuando la respuesta a una pregunta
+# abierta arma un mensaje nuevo (continuación). El precio no: va en el texto para Claude.
+_RESPUESTAS_QUE_SIGUEN = ("viaje", "sentido", "pago")
+_RESPUESTAS_DEL_CLIENTE = ("cliente", "ocasional")
+
+
+def respuestas_del_flete_anterior(
+    lectura_anterior: Any, respuestas_anteriores: Mapping[str, str] | None, lectura_nueva: Any
+) -> dict[str, str]:
+    """Las respuestas del flete anterior que pasan al mensaje que lo completa. Lo que diga
+    el mensaje nuevo gana igual (sentido y pago leídos mandan sobre el botón); el cliente
+    escogido solo pasa si el nombre no cambió."""
+    antes, ahora = _flete_unico(lectura_anterior), _flete_unico(lectura_nueva)
+    if antes is None or ahora is None:
+        return {}
+    resp = {str(k): str(v) for k, v in (respuestas_anteriores or {}).items()}
+    claves = list(_RESPUESTAS_QUE_SIGUEN)
+    if clave_conductor(antes.cliente) == clave_conductor(ahora.cliente):
+        claves += _RESPUESTAS_DEL_CLIENTE
+    return {k: resp[k] for k in claves if k in resp}
+
+
 def decidir(entrada: EntradaDecision) -> Decision:
     """§2.6 con las enmiendas, en este orden (la primera regla que aplica gana):
 
@@ -1182,6 +1591,11 @@ _RELLENO_CIFRA = frozenset(
     {"eran", "son", "fueron", "pesos", "peso", "cop", "total", "valor", "todo", "como",
      "unos", "unas", "mas", "o", "me", "cobraron", "cobro", "pague", "costo", "costaron",
      "salio", "salieron", "vale", "valio", "si", "no"}
+)
+
+
+_PREGUNTAS_SIN_SOBRANTES = frozenset(
+    {PREGUNTA_FLETE_SENTIDO, PREGUNTA_FLETE_PAGO, PREGUNTA_FLETE_CLIENTE, PREGUNTA_CONFIRMAR_FLETE}
 )
 
 
@@ -1270,14 +1684,23 @@ def interpretar_respuesta_escrita(
     # 1. Palabras propias de un botón: tienen que estar TODAS las de la marca (destinos de
     #    dos palabras) y elegir un solo botón; si eligen dos, no se adivina.
     elegidas = []
+    usadas: set[str] = set()
     for o in pregunta.opciones:
         for marca in o.palabras:
             partes = _palabras_de(marca)
             if partes and all(p in conjunto for p in partes):
                 elegidas.append(o)
+                usadas |= set(partes)
                 break
     if elegidas and conjunto & _NEGACIONES:
         return None  # «no es el mismo»: que toque el botón, no se adivina
+    # En las preguntas del flete las palabras de los botones son de todos los días
+    # («regreso», «fiado»): «peaje de regreso 10.500» es un gasto, no la respuesta.
+    if pregunta.clase in _PREGUNTAS_SIN_SOBRANTES:
+        if elegidas and conjunto - usadas:
+            return None
+        if not elegidas and conjunto - PALABRAS_SI - PALABRAS_NO:
+            return None
     if len(elegidas) == 1:
         return elegidas[0]
     if len(elegidas) > 1:

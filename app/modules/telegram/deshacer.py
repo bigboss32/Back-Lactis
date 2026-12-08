@@ -97,8 +97,13 @@ def _quien(
         and vinculo.tipo == VINCULO_CONDUCTOR
         and vinculo.telegram_user_id == telegram_user_id
     ):
-        gastos = anotador._gastos_del_mensaje(db, mensaje.id)
-        if not anotador.conductor_no_puede_tocar(db, vinculo, mensaje, gastos):
+        if anotador.es_mensaje_de_flete(mensaje):
+            flete = anotador.flete_del_mensaje(db, mensaje)
+            no_puede = anotador.conductor_no_puede_tocar_flete(db, vinculo, mensaje, flete)
+        else:
+            gastos = anotador._gastos_del_mensaje(db, mensaje.id)
+            no_puede = anotador.conductor_no_puede_tocar(db, vinculo, mensaje, gastos)
+        if not no_puede:
             return _Actor(vinculo.conductor_nombre or "el conductor", contexto_conductor(vinculo), True), None
         # Como conductor ya no puede (más de 48 h, viaje cerrado…), pero si ese mismo
         # Telegram es dueño con permiso de eliminar, lo quita como dueño.
@@ -201,6 +206,8 @@ def atender(db: Session, cliente: Any, cb: Any) -> Respuesta:
         if actor is None:
             db.rollback()
             return negado
+        if anotador.es_mensaje_de_flete(mensaje):
+            return _deshacer_flete(db, cliente, cb, mensaje, actor)
         servicio = ViaticosService(db, actor.ctx)
         quitados = anotador._gastos_del_mensaje(db, mensaje.id)
         if not quitados:
@@ -252,6 +259,64 @@ def atender(db: Session, cliente: Any, cb: Any) -> Respuesta:
             logger.info("Telegram: no salió el aviso del Deshacer al conductor (%s)", exc.codigo)
     if actor.es_conductor:
         return Respuesta(textos.deshacer_listo_conductor())
+    return Respuesta(textos.deshacer_listo())
+
+
+def _deshacer_flete(db: Session, cliente: Any, cb: Any, mensaje: TelegramMensaje, actor: _Actor) -> Respuesta:
+    """El segundo toque sobre un flete anotado por el bot (ya con los candados tomados y
+    las reglas revisadas): se quita como en Lactis y se marcan los mensajes."""
+    try:
+        flete = anotador.flete_del_mensaje(db, mensaje)
+        if flete is None:
+            # Ya lo quitaron en Lactis: «Listo, lo quité» con su nombre sería falso.
+            mensaje.resultado = RESULTADO_DESHECHO
+            mensaje.deshecho_en = anotador._ahora()
+            mensaje.deshecho_por = "Lactis"
+            mensaje.avisos_pendientes = False
+            db.commit()
+            mensaje.avisos = avisos.editar_entradas(cliente, mensaje, textos.marca_quitado_en_lactis)
+            db.commit()
+            return Respuesta(textos.flete_ya_quitado_en_lactis())
+        viaje = db.get(Viaje, flete.viaje_id)
+        numero = viaje.numero if viaje is not None else 0
+        quien_flete = flete.cliente_nombre
+        total = flete.valor_total
+        anotador.quitar_flete(db, actor.ctx, flete, mensaje.vinculo_id)
+        al_conductor = None
+        if not actor.es_conductor:
+            vinculo = db.get(TelegramVinculo, mensaje.vinculo_id)
+            if vinculo is not None and vinculo.tipo == VINCULO_CONDUCTOR and anotador._vinculo_vivo(vinculo):
+                al_conductor = (
+                    vinculo.chat_id,
+                    textos.aviso_conductor_flete_deshecho(actor.nombre, numero, quien_flete, total),
+                )
+        momento = anotador._ahora()
+        mensaje.resultado = RESULTADO_DESHECHO
+        mensaje.deshecho_en = momento
+        mensaje.deshecho_por = actor.nombre[:150]
+        if mensaje.avisos_pendientes:
+            mensaje.avisos = [
+                {**e, "error": "deshecho"} if e.get("message_id") is None and not e.get("error") else e
+                for e in (mensaje.avisos or [])
+            ]
+            mensaje.avisos_pendientes = False
+        db.commit()
+    except AppException as exc:
+        db.rollback()
+        return Respuesta(textos.no_se_pudo_deshacer(exc.detail), alerta=True)
+
+    mensaje.avisos = avisos.editar_entradas(
+        cliente, mensaje, lambda t: textos.marca_deshecho(t, actor.nombre, momento)
+    )
+    db.commit()
+    if al_conductor is not None:
+        chat_id, texto = al_conductor
+        try:
+            cliente.enviar(chat_id, texto)
+        except TelegramError as exc:
+            logger.info("Telegram: no salió el aviso del Deshacer al conductor (%s)", exc.codigo)
+    if actor.es_conductor:
+        return Respuesta(textos.deshacer_flete_listo_conductor())
     return Respuesta(textos.deshacer_listo())
 
 

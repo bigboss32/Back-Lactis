@@ -425,6 +425,14 @@ def boton_ver(viaje_id: uuid.UUID | str) -> dict[str, str]:
     }
 
 
+def boton_ver_viaje(viaje_id: uuid.UUID | str) -> dict[str, str]:
+    """[Ver en Lactis] a la pantalla del viaje (donde están sus fletes)."""
+    return {
+        "text": textos.BOTON_VER_EN_LACTIS,
+        "url": textos.enlace_ver_viaje(settings.LACTIS_FRONT_URL, viaje_id),
+    }
+
+
 def boton_deshacer(mensaje_id: uuid.UUID) -> dict[str, str]:
     return {"text": textos.BOTON_DESHACER, "callback_data": f"{PREFIJO_DESHACER}:{mensaje_id.hex}"}
 
@@ -455,18 +463,22 @@ def avisos_de_gasto(
     mensaje_id: uuid.UUID,
     viaje_id: uuid.UUID,
     excluir_telegram_user_id: int | None,
+    modos: tuple[str, ...] = (AVISOS_CADA_GASTO,),
+    ver: Any = None,
 ) -> list[dict[str, Any]]:
     """El aviso de un gasto anotado (U4): sin sonido, solo a los dueños que lo pidieron
     uno por uno ('cada_gasto'), con [Deshacer] solo si ese usuario puede eliminar en
     transporte, y [Ver en Lactis]. El dueño que maneja su propio camión no se avisa a sí
-    mismo."""
+    mismo. Un flete usa otros `modos` (el resumen de las 8 p. m. no trae fletes) y su
+    propio botón `ver` (la pantalla del viaje)."""
+    ver = ver or boton_ver
     resultado = []
     for dueno in duenos_para_avisar(db, empresa_id, "consultar"):
         if excluir_telegram_user_id is not None and dueno.telegram_user_id == excluir_telegram_user_id:
             continue
-        if dueno.avisos_modo != AVISOS_CADA_GASTO:
+        if dueno.avisos_modo not in modos:
             continue  # 'resumen' le llega a las 8 p. m.; 'ninguno', nunca
-        fila = [boton_ver(viaje_id)]
+        fila = [ver(viaje_id)]
         if usuario_con_acceso(_usuario(db, dueno.usuario_id), empresa_id, "eliminar"):
             fila.insert(0, boton_deshacer(mensaje_id))
         resultado.append(
@@ -479,7 +491,7 @@ def avisos_de_gasto(
     for invitado in invitados_para_avisar(db, empresa_id):
         if excluir_telegram_user_id is not None and invitado.telegram_user_id == excluir_telegram_user_id:
             continue
-        if invitado.avisos_modo != AVISOS_CADA_GASTO or invitado.chat_id in ya:
+        if invitado.avisos_modo not in modos or invitado.chat_id in ya:
             continue
         resultado.append(
             entrada(ROL_DUENO, invitado.chat_id, texto, botones=None, silencioso=True,

@@ -60,6 +60,7 @@ from app.modules.telegram.cliente import ArchivoMuyGrande, TelegramError
 from app.modules.telegram.decision import (
     Opcion,
     Pregunta,
+    estado_flete_para_leer,
     interpretar_respuesta_escrita,
     _palabras_de,
     palabras_de_gasto_nuevo,
@@ -1923,6 +1924,11 @@ def _contenido_para_claude(
         texto_anterior = textos.mensaje_original(
             anterior.clase, anterior.texto, anterior.transcripcion
         ) or None
+        # Un flete a medias: lo que ya se sabe (botones, el precio escrito solo y lo de los
+        # mensajes anteriores) va también, para que la respuesta lo complete sin perderlo.
+        estado = estado_flete_para_leer(anterior.lectura, anterior.respuestas)
+        if estado:
+            texto_anterior = f"{texto_anterior}\n({estado})" if texto_anterior else estado
         if imagen is None and pdf is None and anterior.archivo_file_id:
             try:
                 datos = _bajar(cliente, anterior.archivo_file_id, MAX_BYTES_DOCUMENTO)
