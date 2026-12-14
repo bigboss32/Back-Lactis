@@ -1,7 +1,8 @@
 """Los HECHOS de plata de la turbo: de dónde salen la caja, las deudas y las series.
 
 La caja no se guarda: se reconstruye sumando lo que ya existe. Cada cosa que mueve
-plata (un abono de un cliente, un gasto, el pago del conductor, un mantenimiento, un
+plata (un abono de un cliente, un gasto, el pago del conductor —lo que se le adelantó, el
+día del adelanto, y el resto, el día de salida—, un mantenimiento, un
 documento, un movimiento de la cuenta, un ajuste para cuadrar con el banco) se convierte
 en un `Hecho` con su fecha, y TODO lo demás —caja al corte, deuda por contraparte, flujo
 del período, gráficas— se calcula sobre esa MISMA lista. Así no hay dos consultas que puedan contar distinto, y los
@@ -44,6 +45,7 @@ from app.modules.transporte.models import (
     VehiculoGasto,
     VehiculoMantenimiento,
     Viaje,
+    ViajeAdelantoConductor,
     ViajeServicio,
     ViajeViatico,
 )
@@ -295,17 +297,47 @@ class CajaRepository:
 
     def _pago_conductores(self, hasta: date | None, vehiculo_id: uuid.UUID | None) -> list[Hecho]:
         """El pago del conductor sale de la caja el día que sale el viaje (es la
-        misma fecha que usa la utilidad); un viaje anulado no cuenta."""
-        criterios = [*self.viajes._vigentes(vehiculo_id), Viaje.pago_conductor > 0]
+        misma fecha que usa la utilidad), MENOS lo que se le adelantó: cada adelanto salió
+        el día en que se le dio. Los dos pedazos son del mismo rubro, así que en el flujo
+        siguen sumando «Pago a conductores» y en total dan el pago del viaje. Un viaje
+        anulado no cuenta (y uno con adelantos no se deja anular)."""
+        criterios_viaje = [*self.viajes._vigentes(vehiculo_id), Viaje.pago_conductor > 0]
+        # TODOS los adelantos vivos, sin corte: el resto del día de salida es el pago menos
+        # todo lo adelantado, aunque algún adelanto sea posterior a `hasta`
+        adelantos = self.db.execute(
+            select(
+                ViajeAdelantoConductor.viaje_id, ViajeAdelantoConductor.fecha,
+                ViajeAdelantoConductor.valor, Viaje.vehiculo_id,
+            )
+            .join(Viaje, Viaje.id == ViajeAdelantoConductor.viaje_id)
+            .where(
+                *criterios_viaje,
+                ViajeAdelantoConductor.empresa_id == self.empresa_id,
+                ViajeAdelantoConductor.deleted_at.is_(None),
+            )
+        ).all()
+        hechos: list[Hecho] = []
+        adelantado: dict[uuid.UUID, Decimal] = defaultdict(lambda: CERO)
+        for viaje_id, fecha, valor, vehiculo in adelantos:
+            adelantado[viaje_id] += Decimal(valor)
+            if hasta is None or fecha <= hasta:
+                hechos.append(
+                    self._egreso(fecha, valor, vehiculo, RUBRO_PAGO_CONDUCTOR, PAGADOR_CAJA, None)
+                )
+        criterios = list(criterios_viaje)
         if hasta is not None:
             criterios.append(Viaje.fecha_salida <= hasta)
         filas = self.db.execute(
-            select(Viaje.fecha_salida, Viaje.pago_conductor, Viaje.vehiculo_id).where(*criterios)
+            select(Viaje.id, Viaje.fecha_salida, Viaje.pago_conductor, Viaje.vehiculo_id)
+            .where(*criterios)
         ).all()
-        return [
-            self._egreso(f[0], f[1], f[2], RUBRO_PAGO_CONDUCTOR, PAGADOR_CAJA, None)
-            for f in filas
-        ]
+        for viaje_id, salida, pago, vehiculo in filas:
+            resto = Decimal(pago) - adelantado[viaje_id]
+            if resto > 0:
+                hechos.append(
+                    self._egreso(salida, resto, vehiculo, RUBRO_PAGO_CONDUCTOR, PAGADOR_CAJA, None)
+                )
+        return hechos
 
     def _mantenimientos(self, hasta: date | None, vehiculo_id: uuid.UUID | None) -> list[Hecho]:
         criterios = [*self.mantenimientos._vigentes(vehiculo_id), VehiculoMantenimiento.valor > 0]

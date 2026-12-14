@@ -18,7 +18,8 @@ viáticos), así que los desgloses suman exacto la cifra grande:
 SUPUESTOS que conviene saber (están dichos también en la pantalla):
   · Lo que no se marca como pagado por el chofer o por la quesera, ni como fiado
     (quedó debiendo a un proveedor), salió de la caja.
-  · El pago del conductor sale de la caja el día que sale el viaje.
+  · El pago del conductor sale de la caja el día que sale el viaje, salvo lo que se le
+    adelantó: eso salió el día de cada adelanto.
   · Los viáticos salen de la caja el día que se le ENTREGAN al conductor (no cuando él
     los gasta) y lo que devuelve vuelve a entrar ese día. Mientras él tenga plata sin
     gastar, esa plata sigue siendo de la turbo: cuenta en la posición.

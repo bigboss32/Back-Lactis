@@ -271,6 +271,23 @@ class ViajeFinalizar(BaseSchema):
     odometro_regreso: Decimal | None = Field(default=None, ge=0)
 
 
+class AdelantoConductorCreate(BaseSchema):
+    """Una parte del pago del conductor de un viaje que se le da antes (POST
+    .../adelantos-conductor). Sale de la caja ese día; no puede ser futura ni pasar lo que
+    falta del pago (lo valida el servicio, con su mensaje)."""
+
+    fecha: date
+    valor: PlataPositiva
+    concepto: str | None = Field(default=None, max_length=200)  # «en efectivo», «por Nequi»…
+
+
+class AdelantoConductorRead(TenantRead):
+    viaje_id: uuid.UUID
+    fecha: date
+    valor: Decimal
+    concepto: str | None
+
+
 class ViajeRead(TenantRead):
     numero: int
     vehiculo_id: uuid.UUID
@@ -314,6 +331,12 @@ class ViajeRead(TenantRead):
     viaticos_saldo: Decimal
     viaticos_por_devolver: Decimal  # lo que tiene sin gastar (si el saldo es > 0)
     viaticos_puesto_de_mas: Decimal  # lo que puso de su bolsillo (si el saldo es < 0)
+    # El pago del conductor, en dos partes (ver «Adelantos al conductor»):
+    #   pago_conductor = adelantado_conductor + pago_conductor_restante
+    # Lo adelantado salió de la caja el día de cada adelanto; el resto, el día de salida.
+    # Con default para que un objeto armado a mano sin estos campos se lea igual.
+    adelantado_conductor: Decimal = Decimal("0.00")
+    pago_conductor_restante: Decimal = Decimal("0.00")
 
 
 # --------------------------------------------------------- gastos del vehículo
@@ -378,6 +401,10 @@ class ViajeDetalleRead(ViajeRead):
     # Se lee de `gastos_vigentes` (propiedad del modelo): los gastos eliminados
     # con soft delete siguen colgados de la relación y no deben salir aquí.
     gastos: list[VehiculoGastoRead] = Field(default=[], validation_alias="gastos_vigentes")
+    # Los adelantos vivos del pago del conductor, por fecha (los borrados no salen)
+    adelantos_conductor: list[AdelantoConductorRead] = Field(
+        default=[], validation_alias="adelantos_conductor_vigentes"
+    )
 
 
 # ------------------------------------------------------------- mantenimientos

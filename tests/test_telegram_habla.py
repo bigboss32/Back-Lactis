@@ -539,7 +539,8 @@ def test_la_migracion_de_los_creditos_cuelga_de_los_invitados_y_conserva_lo_que_
 
     back = Path(__file__).resolve().parents[1]
     script = ScriptDirectory.from_config(Config(str(back / "alembic.ini")))
-    assert script.get_heads() == ["e6b2d9f4a7c1"]
+    # Una sola cabeza, y esta migración en la historia (las que vienen después cuelgan de ella)
+    assert len(script.get_heads()) == 1 and "e6b2d9f4a7c1" in {r.revision for r in script.walk_revisions()}
     migracion = _migracion_creditos()
     assert (migracion.revision, migracion.down_revision) == ("e6b2d9f4a7c1", "d8f3a6c1e5b2")
 

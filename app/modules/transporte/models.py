@@ -237,6 +237,12 @@ class Viaje(TenantMixin, AuditMixin, Base):
     viaticos: Mapped[list["ViajeViatico"]] = relationship(
         back_populates="viaje", lazy="selectin", order_by="ViajeViatico.fecha",
     )
+    # Lo que la caja le ADELANTÓ al conductor de su pago de este viaje (ver
+    # `ViajeAdelantoConductor`). selectin, como los viáticos: la lista de viajes lo suma sin
+    # una consulta por fila.
+    adelantos_conductor: Mapped[list["ViajeAdelantoConductor"]] = relationship(
+        back_populates="viaje", lazy="selectin", order_by="ViajeAdelantoConductor.fecha",
+    )
 
     # ------------------------------------------------- totales SIEMPRE calculados
     # No se desnormalizan a propósito: solo valor_total/abonado del servicio se
@@ -402,6 +408,28 @@ class Viaje(TenantMixin, AuditMixin, Base):
             g.pagado_por == PAGADOR_VIATICOS for g in self.gastos_vigentes
         )
 
+    # ------------------------------------------- los adelantos del pago al conductor
+    # El pago del conductor (`pago_conductor`) es lo que se le paga por el viaje y cuenta
+    # entero en la utilidad. Si la caja le ADELANTA una parte, esa parte sale de la caja el
+    # día del adelanto y solo el resto sale el día de salida (como siempre):
+    #   pago_conductor = adelantado_conductor + pago_conductor_restante
+    @property
+    def adelantos_conductor_vigentes(self) -> list["ViajeAdelantoConductor"]:
+        return [a for a in self.adelantos_conductor if a.deleted_at is None]
+
+    @property
+    def adelantado_conductor(self) -> Decimal:
+        """Lo que ya se le adelantó al conductor de su pago de este viaje."""
+        return sum((a.valor for a in self.adelantos_conductor_vigentes), CERO_PLATA)
+
+    @property
+    def pago_conductor_restante(self) -> Decimal:
+        """Lo que falta del pago del conductor: sale de la caja el día de salida. Nunca
+        negativo (el servidor no deja adelantar más que el pago ni bajar el pago por
+        debajo de lo adelantado)."""
+        resto = Decimal(self.pago_conductor or CERO) - self.adelantado_conductor
+        return resto.quantize(CERO_PLATA) if resto > CERO else CERO_PLATA
+
     # Para las listas: la placa y el alias sin otra vuelta a la base (lazy joined)
     @property
     def vehiculo_placa(self) -> str | None:
@@ -566,6 +594,30 @@ class ViajeViatico(TenantMixin, AuditMixin, Base):
     concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
 
     viaje: Mapped[Viaje] = relationship(back_populates="viaticos")
+
+
+class ViajeAdelantoConductor(TenantMixin, AuditMixin, Base):
+    """Una parte del pago del conductor de UN viaje que la caja le dio ANTES (un
+    adelanto). Sale de la caja el día del adelanto; el resto del pago sale el día de
+    salida, como siempre. No cambia la utilidad del viaje: el pago es el mismo, solo se
+    le dio en dos (o más) veces.
+
+    La suma de los adelantos vivos nunca pasa el `pago_conductor` del viaje (lo cuida el
+    servidor al adelantar y al editar el viaje). No se edita: se borra y se vuelve a
+    registrar (como un abono). Borrado lógico. Sin vehiculo_id propio: es el del viaje, y
+    a un viaje con adelantos no se le cambia el vehículo."""
+
+    __tablename__ = "viaje_adelantos_conductor"
+    __table_args__ = (
+        CheckConstraint("valor > 0", name="ck_viaje_adelantos_conductor_valor_positivo"),
+    )
+
+    viaje_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("viajes.id"), index=True)
+    fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
+
+    viaje: Mapped[Viaje] = relationship(back_populates="adelantos_conductor")
 
 
 class VehiculoMantenimiento(TenantMixin, AuditMixin, PagadoPorMixin, Base):

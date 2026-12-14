@@ -48,6 +48,7 @@ from app.modules.transporte.router import (
     router as transporte_router,
     vehiculos_router as transporte_vehiculos_router,
 )
+from app.modules.transporte.adelantos_router import router as transporte_adelantos_router
 from app.modules.transporte.viaticos_router import router as transporte_viaticos_router
 from app.modules.usuarios.router import permisos_router, roles_router
 from app.modules.usuarios.router import router as usuarios_router
@@ -135,6 +136,7 @@ def create_app() -> FastAPI:
     app.include_router(transporte_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_caja_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_viaticos_router, prefix=f"{prefix}/transporte")
+    app.include_router(transporte_adelantos_router, prefix=f"{prefix}/transporte")
     app.include_router(transporte_telegram_router, prefix=f"{prefix}/transporte")
     app.include_router(telegram_webhook_router, prefix=f"{prefix}/telegram")
     app.include_router(transporte_vehiculos_router, prefix=f"{prefix}/transporte/vehiculos")

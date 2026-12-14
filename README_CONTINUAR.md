@@ -274,6 +274,30 @@ Tres pedidos del dueño después de usar la caja en producción: **"quiero poder
 
 **Cómo se verificó:** back, 9 pruebas nuevas en `tests/test_transporte_caja.py` (comprobadas quitando cada arreglo: 4 fallan como deben); suite completa 3138 pasan y solo fallan las 6 de HEIC (propias de este equipo) y una (`test_bonificaciones_con_el_flete_pagado…`) que cruzó el minuto del reloj en el PDF y pasa sola. Front: 1125 pruebas pasan (12 nuevas) y `ng build` sin avisos. A mano contra el API real con datos de ejemplo: se eliminó un viaje con $148.000 cobrados (la caja subió exactamente el efecto neto del viaje) y se registró un préstamo del administrador (caja y deuda +$100.000, y salió en el resumen, en la tabla de deudas y en los movimientos).
 
+## Adelantos al conductor (14/12/2026, SIN COMMIT, sin subir)
+
+Lo pidió el dueño: «la turbo le adelantó al chofer algo». Se eligió **adelanto de un viaje**:
+una parte del `pago_conductor` del viaje que se le da antes.
+
+- `pago_conductor = adelantado_conductor + pago_conductor_restante`. Cada adelanto sale de la
+  caja el día que se dio; el resto, el día de salida (el supuesto de siempre). La utilidad NO
+  cambia. En la caja los dos pedazos son el rubro «Pago a conductores» (`_pago_conductores`
+  de `caja_repository.py`).
+- Back: tabla `viaje_adelantos_conductor` (modelo `ViajeAdelantoConductor`), migración
+  `c3f8a1d6e9b4` (down `e6b2d9f4a7c1`, SOLO crea la tabla + 4 índices; probada en SQLite, no
+  en Postgres). `POST /transporte/viajes/{id}/adelantos-conductor` (crear) y `DELETE
+  .../{adelanto_id}` (eliminar). Reglas: no fecha futura, no en viaje anulado, nunca más que
+  lo que falta del pago (sin pago anotado no hay adelanto); editar el viaje no deja bajar el
+  pago por debajo de lo adelantado; un viaje con adelantos no se anula, no se borra ni cambia
+  de vehículo. `tomar_viaje_con_cuenta` (viaticos_service.py) lo usan viáticos y adelantos.
+- Front: tarjeta «Pago a Yojan: $X» en el detalle del viaje (lista de adelantos, «Registrar
+  adelanto», papelera; en curso sin pago ofrece «Anotar el pago»), `adelanto-conductor.dialog.ts`,
+  `adelantos-conductor.ts` (las mismas preguntas del servidor), mínimo del pago en «Editar
+  viaje», guardia en Eliminar de la lista, «Anular» con el motivo.
+- Verificado: back 4.116 + las nuevas pasan (la de cabeza de Telegram se aflojó a «una sola
+  cabeza»), front 1.977 (una de Telegram falló una vez y pasa sola), build limpio, probado a
+  mano en dev a 800 px y 375 px. Si se despliega: back primero (con migración), luego front.
+
 ## Cómo verificar
 
 Montar el entorno (el equipo se formateó; esto se hizo el 30/09/2026):
