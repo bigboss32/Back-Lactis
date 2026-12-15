@@ -853,7 +853,8 @@ def test_lo_de_antes_sigue_dando_lo_mismo_con_los_ajustes_en_cero(client, base_d
     escenario_de_julio(client, h)
     c = flujo(client, h, "desde=2026-07-01&hasta=2026-07-31")
     assert set(c["entradas"]) == {
-        "cobros_fletes", "prestamos", "aportes", "ajustes", "viaticos_devueltos", "total",
+        "cobros_fletes", "prestamos", "aportes", "ajustes", "viaticos_devueltos",
+        "prestamos_devueltos", "total",
     }
     assert c["entradas"]["ajustes"] == "0.00" and c["salidas"]["ajustes"] == "0.00"
     # Los renglones de los viáticos del viaje (que llegaron después) también en $0,00

@@ -67,7 +67,6 @@ from app.modules.transporte.models import (  # noqa: F401
     VehiculoGasto,
     VehiculoMantenimiento,
     Viaje,
-    ViajeAdelantoConductor,
     ViajeServicio,
     ViajeServicioLinea,
     ViajeViatico,

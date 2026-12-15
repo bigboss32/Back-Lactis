@@ -130,36 +130,6 @@ MENSAJE_ELIMINAR_VIAJE_CON_VIATICOS = (
 )
 
 
-# Un viaje con adelantos al conductor (plata que de verdad salió de la caja)
-MENSAJE_VEHICULO_CON_ADELANTOS = (
-    "No se puede cambiar el vehículo de un viaje con adelantos al conductor: salieron de la "
-    "caja de este vehículo"
-)
-
-
-def mensaje_pago_menor_que_adelantado(conductor: str, adelantado: Decimal) -> str:
-    """Al editar el viaje, el pago del conductor no puede quedar por debajo de lo que ya se
-    le adelantó (el formulario hace la misma pregunta con `adelantado_conductor`)."""
-    return (
-        f"A {conductor} ya se le adelantaron {pesos(adelantado)} de este viaje: el pago no "
-        "puede quedar en menos. Si el adelanto estaba mal, elimínelo primero"
-    )
-
-
-def mensaje_viaje_con_adelantos(que: str, viaje: Viaje) -> str:
-    """No se anula ni se elimina un viaje con adelantos: es plata que salió de la caja y,
-    con el viaje fuera de las cuentas, la caja dejaría de mostrarla. `que`: 'anular' o
-    'eliminar'."""
-    conductor = normalizar_nombre(viaje.conductor_nombre) or "el conductor"
-    si_se_hizo = " Si el viaje se hizo, finalícelo en vez de anularlo." if que == "anular" else ""
-    return (
-        f"No se puede {que}: a {conductor} se le adelantaron "
-        f"{pesos(viaje.adelantado_conductor)} de su pago en este viaje, y es plata que salió "
-        f"de la caja.{si_se_hizo} Si el adelanto no va, elimínelo primero (en «Pago al "
-        "conductor» del viaje)"
-    )
-
-
 def mensaje_anular_con_gastos_de_viaticos(
     gastado: Decimal, sin_devolver: Decimal | None = None
 ) -> str:
@@ -361,6 +331,13 @@ class VehiculoService(BaseService[Vehiculo]):
             Vehiculo.placa == data["placa"], exclude_id=entity_id
         ):
             raise ConflictError(f"Ya existe un vehículo con la placa {data['placa']}")
+        if "pago_conductor_se_debe_desde" in data:
+            vehiculo = self.repo.get_or_fail(entity_id)
+            if data["pago_conductor_se_debe_desde"] != vehiculo.pago_conductor_se_debe_desde:
+                # Mover la fecha cambia qué pagos de viajes se le deben al conductor: si
+                # ya se le pagaron, no pueden dejar de debérsele
+                with sin_dejar_deudas_en_negativo(self.db, self.ctx, entity_id):
+                    return super().actualizar(entity_id, data)
         return super().actualizar(entity_id, data)
 
     def validar_eliminar(self, obj: Vehiculo) -> None:
@@ -486,10 +463,10 @@ class ViajeService(BaseService[Viaje]):
         cambia_vehiculo = bool(data.get("vehiculo_id")) and data["vehiculo_id"] != viaje.vehiculo_id
         if cambia_vehiculo:
             self._vehiculos().get_or_fail(data["vehiculo_id"])
-        if cambia_vehiculo or "conductor_nombre" in data or "pago_conductor" in data:
-            # Los viáticos y los adelantos se miran con la cuenta tomada y el viaje releído:
-            # una entrega que llega a la vez no se muda con el viaje a la caja de otro
-            # vehículo (ni queda a nombre de nadie), y un adelanto no pasa el pago nuevo
+        if cambia_vehiculo or "conductor_nombre" in data:
+            # Los viáticos se miran con la cuenta tomada y el viaje releído: una entrega que
+            # llega a la vez no se muda con el viaje a la caja de otro vehículo (ni queda a
+            # nombre de nadie)
             bloquear_cuenta(self.db, self.ctx, [viaje.vehiculo_id, data.get("vehiculo_id")])
             viaje = self._releer(entity_id)
         if cambia_vehiculo:
@@ -499,18 +476,6 @@ class ViajeService(BaseService[Viaje]):
                 )
             if viaje.viaticos_vigentes:
                 raise BusinessError(MENSAJE_VEHICULO_CON_VIATICOS)
-            if viaje.adelantos_conductor_vigentes:
-                raise BusinessError(MENSAJE_VEHICULO_CON_ADELANTOS)
-        if (
-            data.get("pago_conductor") is not None
-            and Decimal(data["pago_conductor"]) < viaje.adelantado_conductor
-        ):
-            raise BusinessError(
-                mensaje_pago_menor_que_adelantado(
-                    normalizar_nombre(viaje.conductor_nombre) or "el conductor",
-                    viaje.adelantado_conductor,
-                )
-            )
         if (
             "conductor_nombre" in data
             and not normalizar_nombre(data["conductor_nombre"])
@@ -525,10 +490,28 @@ class ViajeService(BaseService[Viaje]):
             data["odometro_regreso"] if "odometro_regreso" in data else viaje.odometro_regreso,
         )
         salida_anterior = viaje.fecha_salida
-        viaje = super().actualizar(entity_id, data)
+        with self._cuidar_pago_debido(viaje, data):
+            viaje = super().actualizar(entity_id, data)
         if viaje.fecha_salida != salida_anterior:
             self._mover_pagos_de_contado(viaje, salida_anterior)
         return viaje
+
+    def _cuidar_pago_debido(
+        self, viaje: Viaje, data: dict[str, Any]
+    ) -> AbstractContextManager[None]:
+        """Cambiar el pago, el conductor, la fecha de salida o el vehículo de un viaje
+        cuyo pago se le queda debiendo al conductor (o que pasa a debérsele) mueve esa
+        deuda: si ya se le pagó, no puede quedar en negativo."""
+        campos = ("pago_conductor", "conductor_nombre", "fecha_salida", "vehiculo_id")
+        if not any(c in data for c in campos):
+            return nullcontext()
+        vehiculos = {viaje.vehiculo_id, data.get("vehiculo_id") or viaje.vehiculo_id}
+        if not any(
+            self._vehiculos().get_or_fail(v).pago_conductor_se_debe_desde is not None
+            for v in vehiculos
+        ):
+            return nullcontext()
+        return sin_dejar_deudas_en_negativo(self.db, self.ctx, *vehiculos)
 
     def _releer(self, viaje_id: uuid.UUID) -> Viaje:
         """El viaje como quedó en la base DESPUÉS de esperar la cuenta (`bloquear_cuenta`):
@@ -568,9 +551,6 @@ class ViajeService(BaseService[Viaje]):
         return sum((Decimal(s.abonado) for s in viaje.servicios_vigentes), CERO)
 
     def validar_eliminar(self, obj: Viaje) -> None:
-        if obj.adelantos_conductor_vigentes:
-            # Ni con la confirmación de los abonos: fue plata que salió de la caja
-            raise BusinessError(mensaje_viaje_con_adelantos("eliminar", obj))
         if obj.tiene_viaticos:
             # Ni con la confirmación de los abonos: las entregas y devoluciones fueron
             # plata de la caja, y borrar el viaje las sacaría de la cuenta
@@ -614,9 +594,11 @@ class ViajeService(BaseService[Viaje]):
 
     def _cuidar_deudas(self, viaje: Viaje) -> AbstractContextManager[None]:
         """Anular o borrar el viaje saca de la cuenta los gastos que puso el chofer o la
-        quesera, o que quedaron fiados con un proveedor: si ya se les había pagado, la
-        deuda quedaría en negativo."""
-        if any(_puso_otro(g) for g in viaje.gastos_vigentes):
+        quesera, o que quedaron fiados con un proveedor, y el pago del conductor si se le
+        quedó debiendo: si ya se les había pagado, la deuda quedaría en negativo."""
+        if any(_puso_otro(g) for g in viaje.gastos_vigentes) or (
+            viaje.pago_conductor_se_debe and (viaje.pago_conductor or CERO) > CERO
+        ):
             return sin_dejar_deudas_en_negativo(self.db, self.ctx, viaje.vehiculo_id)
         return nullcontext()
 
@@ -670,8 +652,6 @@ class ViajeService(BaseService[Viaje]):
         # finaliza) ni con plata que el conductor todavía tiene.
         bloquear_cuenta(self.db, self.ctx, [viaje.vehiculo_id])
         viaje = self._releer(viaje_id)
-        if viaje.adelantos_conductor_vigentes:
-            raise BusinessError(mensaje_viaje_con_adelantos("anular", viaje))
         if viaje.viaticos_gastados > CERO:
             raise BusinessError(
                 mensaje_anular_con_gastos_de_viaticos(

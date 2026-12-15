@@ -69,6 +69,9 @@ class VehiculoCreate(BaseSchema):
     tarifa_kilo: TarifaKilo = Decimal("0")
     odometro_actual: Decimal = Field(default=Decimal("0"), ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
+    # Desde qué fecha de salida el pago del conductor se le queda debiendo (no sale de la
+    # caja al salir el viaje); null = sale de la caja el día de salida, como siempre
+    pago_conductor_se_debe_desde: date | None = None
 
 
 class VehiculoUpdate(BaseSchema):
@@ -82,6 +85,7 @@ class VehiculoUpdate(BaseSchema):
     # La corrección MANUAL del odómetro va por aquí (el flujo normal solo sube)
     odometro_actual: Decimal | None = Field(default=None, ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
+    pago_conductor_se_debe_desde: date | None = None
     estado: str | None = None
 
 
@@ -95,6 +99,7 @@ class VehiculoRead(TenantRead):
     tarifa_kilo: Decimal
     odometro_actual: Decimal
     observaciones: str | None
+    pago_conductor_se_debe_desde: date | None = None
 
 
 # --------------------------------------------------------------------- abonos
@@ -271,23 +276,6 @@ class ViajeFinalizar(BaseSchema):
     odometro_regreso: Decimal | None = Field(default=None, ge=0)
 
 
-class AdelantoConductorCreate(BaseSchema):
-    """Una parte del pago del conductor de un viaje que se le da antes (POST
-    .../adelantos-conductor). Sale de la caja ese día; no puede ser futura ni pasar lo que
-    falta del pago (lo valida el servicio, con su mensaje)."""
-
-    fecha: date
-    valor: PlataPositiva
-    concepto: str | None = Field(default=None, max_length=200)  # «en efectivo», «por Nequi»…
-
-
-class AdelantoConductorRead(TenantRead):
-    viaje_id: uuid.UUID
-    fecha: date
-    valor: Decimal
-    concepto: str | None
-
-
 class ViajeRead(TenantRead):
     numero: int
     vehiculo_id: uuid.UUID
@@ -313,8 +301,12 @@ class ViajeRead(TenantRead):
     # gasto (o a quién se le quedó debiendo). Los SEIS pedazos:
     #   total_gastos_viaje = pago_conductor + gastos_pagados_caja + puesto_por_conductor
     #                        + puesto_por_quesera + puesto_por_proveedor + viaticos_gastados
-    #   caja_del_viaje = total_cobrado - pago_conductor - gastos_pagados_caja
+    #   caja_del_viaje = total_cobrado - pago_conductor_de_caja - gastos_pagados_caja
     #                    - viaticos_entregados + viaticos_devueltos
+    # El pago del conductor se le queda debiendo (no sale de la caja al salir el viaje):
+    # lo dice su vehículo desde una fecha. Entonces pago_conductor_de_caja es 0.
+    pago_conductor_se_debe: bool = False
+    pago_conductor_de_caja: Decimal = Decimal("0.00")
     total_cobrado: Decimal
     gastos_pagados_caja: Decimal
     puesto_por_conductor: Decimal
@@ -331,12 +323,6 @@ class ViajeRead(TenantRead):
     viaticos_saldo: Decimal
     viaticos_por_devolver: Decimal  # lo que tiene sin gastar (si el saldo es > 0)
     viaticos_puesto_de_mas: Decimal  # lo que puso de su bolsillo (si el saldo es < 0)
-    # El pago del conductor, en dos partes (ver «Adelantos al conductor»):
-    #   pago_conductor = adelantado_conductor + pago_conductor_restante
-    # Lo adelantado salió de la caja el día de cada adelanto; el resto, el día de salida.
-    # Con default para que un objeto armado a mano sin estos campos se lea igual.
-    adelantado_conductor: Decimal = Decimal("0.00")
-    pago_conductor_restante: Decimal = Decimal("0.00")
 
 
 # --------------------------------------------------------- gastos del vehículo
@@ -401,10 +387,6 @@ class ViajeDetalleRead(ViajeRead):
     # Se lee de `gastos_vigentes` (propiedad del modelo): los gastos eliminados
     # con soft delete siguen colgados de la relación y no deben salir aquí.
     gastos: list[VehiculoGastoRead] = Field(default=[], validation_alias="gastos_vigentes")
-    # Los adelantos vivos del pago del conductor, por fecha (los borrados no salen)
-    adelantos_conductor: list[AdelantoConductorRead] = Field(
-        default=[], validation_alias="adelantos_conductor_vigentes"
-    )
 
 
 # ------------------------------------------------------------- mantenimientos

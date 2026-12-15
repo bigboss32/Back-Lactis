@@ -501,7 +501,8 @@ def test_ejemplo_b_se_pasa_y_la_turbo_le_debe_en_la_fila_del_viaje(client, base_
         1900000, 0, 50000, 2350000)
     assert e["deudas"] == [{
         "contraparte": "viaticos", "nombre": "Yojan", "prestado": "0.00",
-        "gastos_pagados": "50000.00", "pagado": "0.00", "saldo": "50000.00",
+        "gastos_pagados": "50000.00", "pagado": "0.00", "pago_viajes": "0.00",
+        "le_presto": "0.00", "devolvio": "0.00", "saldo": "50000.00",
         "viaje_id": vid, "viaje_numero": 1,
     }]
     pantalla = viaticos(client, h, vid)

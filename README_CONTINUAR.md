@@ -274,29 +274,49 @@ Tres pedidos del dueño después de usar la caja en producción: **"quiero poder
 
 **Cómo se verificó:** back, 9 pruebas nuevas en `tests/test_transporte_caja.py` (comprobadas quitando cada arreglo: 4 fallan como deben); suite completa 3138 pasan y solo fallan las 6 de HEIC (propias de este equipo) y una (`test_bonificaciones_con_el_flete_pagado…`) que cruzó el minuto del reloj en el PDF y pasa sola. Front: 1125 pruebas pasan (12 nuevas) y `ng build` sin avisos. A mano contra el API real con datos de ejemplo: se eliminó un viaje con $148.000 cobrados (la caja subió exactamente el efecto neto del viaje) y se registró un préstamo del administrador (caja y deuda +$100.000, y salió en el resumen, en la tabla de deudas y en los movimientos).
 
-## Adelantos al conductor (14/12/2026, SIN COMMIT, sin subir)
+## Pago del conductor por mes y préstamos de la turbo (14/12/2026, en producción: back primero, después front)
 
-Lo pidió el dueño: «la turbo le adelantó al chofer algo». Se eligió **adelanto de un viaje**:
-una parte del `pago_conductor` del viaje que se le da antes.
+Reemplaza «Adelantos al conductor» (subido el 14/12/2026: back `fd3eefd`, front `f1b677e`). El
+dueño dijo que no era eso: **(1)** registrar en «Caja y deudas» que la turbo le prestó a alguien y
+que esa persona le queda debiendo, y **(2)** al conductor ya no se le paga por viaje (unos $600.000)
+sino el mes completo de una vez. Decidió: cada viaje sigue llevando su pago como gasto, pero
+**no sale de la caja**: queda como deuda con el conductor y se paga con «Pagar deuda»; **desde el
+1/12/2026**; lo que la turbo le presta al conductor **se descuenta** de lo que ella le debe; y
+**quitar** lo de adelantos (en producción no había ninguno).
 
-- `pago_conductor = adelantado_conductor + pago_conductor_restante`. Cada adelanto sale de la
-  caja el día que se dio; el resto, el día de salida (el supuesto de siempre). La utilidad NO
-  cambia. En la caja los dos pedazos son el rubro «Pago a conductores» (`_pago_conductores`
-  de `caja_repository.py`).
-- Back: tabla `viaje_adelantos_conductor` (modelo `ViajeAdelantoConductor`), migración
-  `c3f8a1d6e9b4` (down `e6b2d9f4a7c1`, SOLO crea la tabla + 4 índices; probada en SQLite, no
-  en Postgres). `POST /transporte/viajes/{id}/adelantos-conductor` (crear) y `DELETE
-  .../{adelanto_id}` (eliminar). Reglas: no fecha futura, no en viaje anulado, nunca más que
-  lo que falta del pago (sin pago anotado no hay adelanto); editar el viaje no deja bajar el
-  pago por debajo de lo adelantado; un viaje con adelantos no se anula, no se borra ni cambia
-  de vehículo. `tomar_viaje_con_cuenta` (viaticos_service.py) lo usan viáticos y adelantos.
-- Front: tarjeta «Pago a Yojan: $X» en el detalle del viaje (lista de adelantos, «Registrar
-  adelanto», papelera; en curso sin pago ofrece «Anotar el pago»), `adelanto-conductor.dialog.ts`,
-  `adelantos-conductor.ts` (las mismas preguntas del servidor), mínimo del pago en «Editar
-  viaje», guardia en Eliminar de la lista, «Anular» con el motivo.
-- Verificado: back 4.116 + las nuevas pasan (la de cabeza de Telegram se aflojó a «una sola
-  cabeza»), front 1.977 (una de Telegram falló una vez y pasa sola), build limpio, probado a
-  mano en dev a 800 px y 375 px. Si se despliega: back primero (con migración), luego front.
+- **Vehículo:** `vehiculos.pago_conductor_se_debe_desde` (DATE, nula). Un viaje que sale ese día o
+  después (`Vehiculo.pago_conductor_se_debe`, `Viaje.pago_conductor_se_debe`) deja su pago como
+  deuda: hecho de egreso rubro `pago_conductor` con pagador `conductor` y su nombre
+  (`_pago_conductores` de `caja_repository.py`). `Viaje.pago_conductor_de_caja` y
+  `caja_del_viaje` ya no lo restan. La utilidad no cambia. Se pone en «Editar vehículo» → «Pago del
+  conductor: Se le queda debiendo · Se le debe desde».
+- **Préstamos de la turbo:** movimientos `prestamo_dado` (sale de la caja, baja lo que la turbo
+  debe) y `devolucion` (entra, lo sube), contraparte nueva `persona` (con nombre) además de
+  conductor / quesera / administrador. `deudas_de` trae `pago_viajes`, `le_presto`, `devolvio`:
+  `saldo = prestado + gastos_pagados + pago_viajes + devolvio − pagado − le_presto`. Un saldo
+  negativo es lo que esa persona le debe a la turbo: `total_le_deben` (aparte de `total_deuda`, que
+  ahora suma solo los positivos) y `posicion_neta` lo suma. Guardias: la devolución no pasa de lo
+  que debe; no se elimina un préstamo ya devuelto; un pago no se le hace a quien le debe a la turbo.
+- **Guardias del pago debido** (`sin_dejar_deudas_en_negativo`, compara `se_le_debia`): bajar el
+  pago, cambiar conductor / fecha / vehículo, anular o eliminar un viaje cuyo pago ya se le pagó,
+  y mover o quitar la fecha del vehículo, si dejan la deuda en negativo.
+- **Flujo:** entradas `prestamos_devueltos`, salidas `prestamos_dados`; `egresos_por_pagador`
+  trae `pago_debido` (no es «de su bolsillo»).
+- **Migración `d5e2b7c4f1a8`** (down `c3f8a1d6e9b4`): agrega la columna y BORRA la tabla
+  `viaje_adelantos_conductor`; si queda un adelanto vigente, se detiene sin tocar nada (el despliegue falla y sigue la versión anterior). El downgrade la recrea igual.
+- **Front:** campo en el vehículo; pista del pago en «Editar viaje» según la fecha; en el detalle
+  del viaje, lápiz en «Pago al conductor» (abre Editar) y «se le debe: no salió de la caja»;
+  «Plata del viaje» con lo que de verdad salió. En «Caja y deudas»: menú «Más» con los dos
+  movimientos nuevos, columnas «Pago de sus viajes» y «Le prestó la turbo», tarjeta «Le deben a la
+  turbo» y tabla «Lo que le deben a la turbo» con «Devolvió». Todo desglose suma su cifra grande.
+- **Verificado:** back suite completa (ver abajo), 12 pruebas nuevas (`test_transporte_pago_mensual*.py`);
+  front 1.990 pruebas y build limpio; a mano en dev (escritorio y 375 px): fecha en el vehículo,
+  pago de $600.000 en un viaje de diciembre, préstamo a Yojan descontado, préstamo a otra persona,
+  devolución parcial y con tope, y el pago del mes que deja el saldo en $0.
+- **Al desplegar:** back primero (corre la migración), luego front. Después, en LA PALOMA (KNL933)
+  poner «Se le debe desde 01/12/2026» (los viajes 6 y 7 son de diciembre; el 7 tiene $1.000 de pago,
+  quizá de prueba). Ojo: el campo de fecha, escrito a mano «1/12/2026», lo lee como 12 de enero
+  (pasa en todos los datepicker de la app): elegirla en el calendario.
 
 ## Cómo verificar
 

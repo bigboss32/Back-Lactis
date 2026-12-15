@@ -162,26 +162,6 @@ def _orden(registro: Any) -> tuple:
     return (registro.fecha, str(registro.created_at or ""), str(registro.id))
 
 
-def tomar_viaje_con_cuenta(db, ctx, viajes: ViajeRepository, viaje_id: uuid.UUID) -> Viaje:
-    """El viaje, con la cuenta de su vehículo tomada y releído DESPUÉS de esperarla. Lo
-    usan los viáticos y los adelantos al conductor: los dos mueven la caja del vehículo.
-
-    Nunca `select(Viaje).with_for_update()`: `Viaje.vehiculo` es lazy="joined" y
-    Postgres rechaza un FOR UPDATE con LEFT JOIN (0A000). Se toma la fila del vehículo
-    (sin JOIN), que es lo que comparten todas las cuentas de la turbo."""
-    consulta = viajes.base_query().where(Viaje.id == viaje_id)
-    vehiculo_id = db.scalar(consulta.with_only_columns(Viaje.vehiculo_id))
-    if vehiculo_id is None:
-        raise NotFoundError("Viaje no encontrado")
-    bloquear_cuenta(db, ctx, [vehiculo_id])
-    viaje = db.scalars(consulta.execution_options(populate_existing=True)).one_or_none()
-    if viaje is None:  # lo borraron mientras se esperaba la cuenta
-        raise NotFoundError("Viaje no encontrado")
-    if viaje.vehiculo_id != vehiculo_id:
-        raise ConflictError(MENSAJE_VIAJE_CAMBIO)
-    return viaje
-
-
 # --------------------------------------------------------------------- servicios
 class ViaticoMovimientoRepository(BaseRepository[ViajeViatico]):
     model = ViajeViatico
@@ -209,7 +189,24 @@ class ViaticosService:
 
     # --------------------------------------------------------------- el viaje
     def _tomar_viaje(self, viaje_id: uuid.UUID) -> Viaje:
-        return tomar_viaje_con_cuenta(self.db, self.ctx, self.viajes, viaje_id)
+        """El viaje, con la cuenta de su vehículo tomada y releído DESPUÉS de esperarla.
+
+        Nunca `select(Viaje).with_for_update()`: `Viaje.vehiculo` es lazy="joined" y
+        Postgres rechaza un FOR UPDATE con LEFT JOIN (0A000). Se toma la fila del vehículo
+        (sin JOIN), que es lo que comparten todas las cuentas de la turbo."""
+        consulta = self.viajes.base_query().where(Viaje.id == viaje_id)
+        vehiculo_id = self.db.scalar(consulta.with_only_columns(Viaje.vehiculo_id))
+        if vehiculo_id is None:
+            raise NotFoundError("Viaje no encontrado")
+        bloquear_cuenta(self.db, self.ctx, [vehiculo_id])
+        viaje = self.db.scalars(
+            consulta.execution_options(populate_existing=True)
+        ).one_or_none()
+        if viaje is None:  # lo borraron mientras se esperaba la cuenta
+            raise NotFoundError("Viaje no encontrado")
+        if viaje.vehiculo_id != vehiculo_id:
+            raise ConflictError(MENSAJE_VIAJE_CAMBIO)
+        return viaje
 
     @staticmethod
     def _conductor(viaje: Viaje) -> str:

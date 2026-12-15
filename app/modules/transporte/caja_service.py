@@ -8,18 +8,23 @@ viáticos), así que los desgloses suman exacto la cifra grande:
                 - egresos pagados con la caja - pagos - retiros - ajustes que salen
                 - viáticos entregados
     deuda(c)  = préstamos de c + gastos que c puso de su bolsillo (o que le quedaron
-                debiendo, si c es un proveedor: lo fiado) - pagos a c
+                debiendo, si c es un proveedor: lo fiado) + el pago de sus viajes que se
+                le quedó debiendo + lo que c le devolvió a la turbo - pagos a c
+                - lo que la turbo le prestó a c
+                (negativa: c le debe a la turbo; con un chofer, lo que se le prestó se le
+                descuenta así de lo que se le debe)
     deuda(viáticos del viaje v) = lo que su conductor puso de más (viaticos_puso)
                 - lo que una entrega posterior le cubrió (viaticos_cubierto)  >= 0
     sin gastar = viáticos entregados - gastados con ellos - devueltos + lo puesto de más
                = Σ por viaje de max(0, entregado - gastado - devuelto)
-    posición  = caja + por cobrar + viáticos sin gastar - deuda total
+    posición  = caja + por cobrar + viáticos sin gastar + lo que le deben a la turbo
+                - lo que debe la turbo
 
 SUPUESTOS que conviene saber (están dichos también en la pantalla):
   · Lo que no se marca como pagado por el chofer o por la quesera, ni como fiado
     (quedó debiendo a un proveedor), salió de la caja.
-  · El pago del conductor sale de la caja el día que sale el viaje, salvo lo que se le
-    adelantó: eso salió el día de cada adelanto.
+  · El pago del conductor sale de la caja el día que sale el viaje, salvo desde la fecha
+    que diga su vehículo: de ahí en adelante se le queda debiendo hasta que se le pague.
   · Los viáticos salen de la caja el día que se le ENTREGAN al conductor (no cuando él
     los gasta) y lo que devuelve vuelve a entrar ese día. Mientras él tenga plata sin
     gastar, esa plata sigue siendo de la turbo: cuenta en la posición.
@@ -76,6 +81,7 @@ from app.modules.transporte.models import (
     CONTRAPARTE_ADMIN,
     CONTRAPARTE_CONDUCTOR,
     CONTRAPARTE_NINGUNA,
+    CONTRAPARTE_PERSONA,
     CONTRAPARTE_PROVEEDOR,
     CONTRAPARTE_QUESERA,
     CONTRAPARTE_VIATICOS,
@@ -84,8 +90,10 @@ from app.modules.transporte.models import (
     MOV_AJUSTE_ENTRA,
     MOV_AJUSTE_SALE,
     MOV_APORTE,
+    MOV_DEVOLUCION,
     MOV_PAGO,
     MOV_PRESTAMO,
+    MOV_PRESTAMO_DADO,
     MOV_RETIRO,
     PAGADOR_CAJA,
     PAGADOR_CONDUCTOR,
@@ -193,9 +201,12 @@ def efecto_en_caja(hecho: Hecho) -> Decimal:
     """Cuánto sube (+) o baja (−) el efectivo de la turbo."""
     if hecho.tipo in (
         HECHO_COBRO, MOV_PRESTAMO, MOV_APORTE, MOV_AJUSTE_ENTRA, HECHO_VIATICOS_DEVOLUCION,
+        MOV_DEVOLUCION,
     ):
         return hecho.valor
-    if hecho.tipo in (MOV_PAGO, MOV_RETIRO, MOV_AJUSTE_SALE, HECHO_VIATICOS_ENTREGA):
+    if hecho.tipo in (
+        MOV_PAGO, MOV_RETIRO, MOV_AJUSTE_SALE, HECHO_VIATICOS_ENTREGA, MOV_PRESTAMO_DADO,
+    ):
         return -hecho.valor
     if hecho.tipo == HECHO_EGRESO:
         # Lo que pagó el chofer o la quesera, o quedó fiado con un proveedor, no sale
@@ -210,10 +221,11 @@ def efecto_en_caja(hecho: Hecho) -> Decimal:
 def efecto_en_deuda(hecho: Hecho) -> Decimal:
     """Cuánto sube (+) o baja (−) lo que la turbo debe, sea a quien sea. Un aporte, un
     retiro, un ajuste para cuadrar con el banco, una entrega o devolución de viáticos y
-    un gasto pagado con viáticos no dejan deuda con nadie: 0."""
-    if hecho.tipo in (MOV_PRESTAMO, HECHO_VIATICOS_PUSO):
+    un gasto pagado con viáticos no dejan deuda con nadie: 0. Lo que la turbo PRESTA baja
+    lo que debe (o deja a esa persona debiéndole), y lo que le devuelven lo vuelve a subir."""
+    if hecho.tipo in (MOV_PRESTAMO, HECHO_VIATICOS_PUSO, MOV_DEVOLUCION):
         return hecho.valor
-    if hecho.tipo in (MOV_PAGO, HECHO_VIATICOS_CUBIERTO):
+    if hecho.tipo in (MOV_PAGO, HECHO_VIATICOS_CUBIERTO, MOV_PRESTAMO_DADO):
         return -hecho.valor
     if hecho.tipo == HECHO_EGRESO and hecho.pagador not in (PAGADOR_CAJA, PAGADOR_VIATICOS):
         return hecho.valor
@@ -253,9 +265,10 @@ def _llave_de_deuda(
 def deudas_de(hechos: list[Hecho]) -> list[DeudaTurbo]:
     """Una fila por contraparte con historia: la quesera, el administrador, cada chofer y
     cada proveedor (lo fiado) por nombre, y una por cada viaje en que el conductor puso de
-    su bolsillo en los viáticos. La más grande primero. `saldo` = prestado + gastos
-    pagados (o fiados, o lo puesto de más en viáticos) - pagado (o cubierto por una
-    entrega posterior)."""
+    su bolsillo en los viáticos. La más grande primero (las que le deben a la turbo, al
+    final). `saldo` = prestado + gastos pagados (o fiados, o lo puesto de más en
+    viáticos) + pago de sus viajes que se le debe + devolvió - pagado (o cubierto por una
+    entrega posterior) - lo que la turbo le prestó."""
     acumulado: dict[tuple[str, str], dict[str, Any]] = {}
     for hecho in sorted(hechos, key=lambda h: h.fecha):
         if efecto_en_deuda(hecho) == CERO:
@@ -270,7 +283,8 @@ def deudas_de(hechos: list[Hecho]) -> list[DeudaTurbo]:
                 # administrador no llevan. En la de viáticos, el conductor del viaje.
                 "nombre": (normalizar_nombre(hecho.nombre) or SIN_NOMBRE)
                 if llave[0] in CONTRAPARTES_CON_NOMBRE or de_viaticos else None,
-                "prestado": CERO, "gastos_pagados": CERO, "pagado": CERO,
+                "prestado": CERO, "gastos_pagados": CERO, "pago_viajes": CERO,
+                "pagado": CERO, "le_presto": CERO, "devolvio": CERO,
                 "viaje_id": hecho.viaje_id if de_viaticos else None,
                 "viaje_numero": hecho.viaje_numero if de_viaticos else None,
             },
@@ -279,15 +293,43 @@ def deudas_de(hechos: list[Hecho]) -> list[DeudaTurbo]:
             fila["prestado"] += hecho.valor
         elif hecho.tipo in (MOV_PAGO, HECHO_VIATICOS_CUBIERTO):
             fila["pagado"] += hecho.valor
+        elif hecho.tipo == MOV_PRESTAMO_DADO:
+            fila["le_presto"] += hecho.valor
+        elif hecho.tipo == MOV_DEVOLUCION:
+            fila["devolvio"] += hecho.valor
+        elif hecho.tipo == HECHO_EGRESO and hecho.rubro == RUBRO_PAGO_CONDUCTOR:
+            fila["pago_viajes"] += hecho.valor  # su pago, que se le quedó debiendo
         else:
             # Lo que puso o fió; de los viáticos, lo que el conductor puso de más
             fila["gastos_pagados"] += hecho.valor
     deudas = [
-        DeudaTurbo(**fila, saldo=fila["prestado"] + fila["gastos_pagados"] - fila["pagado"])
+        DeudaTurbo(
+            **fila,
+            saldo=fila["prestado"] + fila["gastos_pagados"] + fila["pago_viajes"]
+            + fila["devolvio"] - fila["pagado"] - fila["le_presto"],
+        )
         for fila in acumulado.values()
     ]
     deudas.sort(key=lambda d: (-d.saldo, d.nombre or "", d.viaje_numero or 0))
     return deudas
+
+
+def se_le_debia(deuda: DeudaTurbo) -> Decimal:
+    """Lo que la turbo le debe a esa contraparte SIN contar lo que ella le prestó (ni lo
+    que le devolvió): prestado + gastos + pago de sus viajes - pagado. Es lo que no puede
+    quedar en negativo: si queda, la turbo le pagó de más algo que ya no existe."""
+    return deuda.prestado + deuda.gastos_pagados + deuda.pago_viajes - deuda.pagado
+
+
+def deuda_de(
+    deudas: list[DeudaTurbo], contraparte: str, nombre: str | None
+) -> DeudaTurbo | None:
+    """La fila de esa contraparte (la del chofer por su nombre, sin las de viáticos)."""
+    llave = _llave_de_deuda(contraparte, nombre)
+    for deuda in deudas:
+        if _llave_de_deuda(deuda.contraparte, deuda.nombre, deuda.viaje_id) == llave:
+            return deuda
+    return None
 
 
 def saldo_con(deudas: list[DeudaTurbo], contraparte: str, nombre: str | None) -> Decimal:
@@ -339,15 +381,18 @@ class CajaTurboService:
     ) -> EstadoCajaTurbo:
         caja = sum((efecto_en_caja(h) for h in hechos), CERO)
         deudas = deudas_de(hechos)
-        total_deuda = sum((d.saldo for d in deudas), CERO)
+        # Lo que debe la turbo y lo que le deben a ella, cada uno por su lado: un saldo
+        # negativo (le prestó a alguien, o le pagó de más) no resta de lo que debe a otros
+        total_deuda = sum((d.saldo for d in deudas if d.saldo > CERO), CERO)
+        le_deben = sum((-d.saldo for d in deudas if d.saldo < CERO), CERO)
         por_cobrar = self._por_cobrar(hechos, hasta, vehiculo_id)
         por_viaje = self._viaticos_por_viaje(hechos)
         en_poder = sum((v.por_devolver for v in por_viaje), CERO)
         return EstadoCajaTurbo(
             hasta=hasta, vehiculo_id=vehiculo_id, caja=caja, deudas=deudas,
-            total_deuda=total_deuda, por_cobrar=por_cobrar,
+            total_deuda=total_deuda, total_le_deben=le_deben, por_cobrar=por_cobrar,
             viaticos_en_poder=en_poder, viaticos_por_viaje=por_viaje,
-            posicion_neta=caja + por_cobrar + en_poder - total_deuda,
+            posicion_neta=caja + por_cobrar + en_poder + le_deben - total_deuda,
         )
 
     @staticmethod
@@ -417,7 +462,7 @@ class CajaTurboService:
         previos = [h for h in hechos if h.fecha < desde]
         del_periodo = [h for h in hechos if h.fecha >= desde]
         caja_inicial = sum((efecto_en_caja(h) for h in previos), CERO)
-        deuda_inicial = sum((efecto_en_deuda(h) for h in previos), CERO)
+        deuda_inicial = _saldo_por_llave(previos)
 
         entradas, salidas, egresos = self._flujo(del_periodo)
         variacion = entradas.total - salidas.total
@@ -437,8 +482,10 @@ class CajaTurboService:
         hechos: list[Hecho],
     ) -> tuple[EntradasCaja, SalidasCaja, EgresosPorPagador]:
         cobros = prestamos = aportes = ajustes_entran = viaticos_devueltos = CERO
+        devueltos = prestados = CERO
         gastos = pago_conductores = mantenimientos = documentos = CERO
         pagos = retiros = ajustes_salen = viaticos_entregados = CERO
+        pago_debido = CERO
         por_pagador = {
             PAGADOR_CAJA: CERO, PAGADOR_CONDUCTOR: CERO, PAGADOR_QUESERA: CERO,
             PAGADOR_PROVEEDOR: CERO, PAGADOR_VIATICOS: CERO,
@@ -454,6 +501,10 @@ class CajaTurboService:
                 pagos += h.valor
             elif h.tipo == MOV_RETIRO:
                 retiros += h.valor
+            elif h.tipo == MOV_PRESTAMO_DADO:
+                prestados += h.valor
+            elif h.tipo == MOV_DEVOLUCION:
+                devueltos += h.valor
             elif h.tipo == MOV_AJUSTE_ENTRA:
                 ajustes_entran += h.valor
             elif h.tipo == MOV_AJUSTE_SALE:
@@ -465,6 +516,11 @@ class CajaTurboService:
             elif h.tipo in (HECHO_VIATICOS_PUSO, HECHO_VIATICOS_CUBIERTO):
                 continue  # mueven lo que se debe, no la caja
             elif h.tipo == HECHO_EGRESO:
+                if h.rubro == RUBRO_PAGO_CONDUCTOR and h.pagador == PAGADOR_CONDUCTOR:
+                    # El pago del viaje que se le quedó debiendo: no lo puso de su bolsillo
+                    # ni salió de la caja; sale el día que se le paga (un pago de deuda)
+                    pago_debido += h.valor
+                    continue
                 por_pagador[h.pagador] += h.valor
                 if h.pagador != PAGADOR_CAJA:
                     continue  # lo puso otro o quedó fiado: no salió de la caja
@@ -484,16 +540,20 @@ class CajaTurboService:
             EntradasCaja(
                 cobros_fletes=cobros, prestamos=prestamos, aportes=aportes,
                 ajustes=ajustes_entran, viaticos_devueltos=viaticos_devueltos,
-                total=cobros + prestamos + aportes + ajustes_entran + viaticos_devueltos,
+                prestamos_devueltos=devueltos,
+                total=(
+                    cobros + prestamos + aportes + ajustes_entran + viaticos_devueltos
+                    + devueltos
+                ),
             ),
             SalidasCaja(
                 gastos=gastos, pago_conductores=pago_conductores,
                 mantenimientos=mantenimientos, documentos=documentos,
                 pagos_deudas=pagos, retiros=retiros, ajustes=ajustes_salen,
-                viaticos_entregados=viaticos_entregados,
+                viaticos_entregados=viaticos_entregados, prestamos_dados=prestados,
                 total=(
                     gastos + pago_conductores + mantenimientos + documentos + pagos
-                    + retiros + ajustes_salen + viaticos_entregados
+                    + retiros + ajustes_salen + viaticos_entregados + prestados
                 ),
             ),
             EgresosPorPagador(
@@ -502,14 +562,15 @@ class CajaTurboService:
                 quesera=por_pagador[PAGADOR_QUESERA],
                 proveedor=por_pagador[PAGADOR_PROVEEDOR],
                 viaticos=por_pagador[PAGADOR_VIATICOS],
-                total=sum(por_pagador.values(), CERO),
+                pago_debido=pago_debido,
+                total=sum(por_pagador.values(), CERO) + pago_debido,
             ),
         )
 
     @staticmethod
     def _serie(
         hechos: list[Hecho], desde: date, hasta: date, granularidad: str,
-        caja_inicial: Decimal, deuda_inicial: Decimal,
+        caja_inicial: Decimal, deuda_inicial: dict[tuple[str, str], Decimal],
     ) -> list[PuntoCajaTurbo]:
         """Un punto por tramo, con los tramos vacíos incluidos (la gráfica necesita el
         eje completo). `saldo` y `deuda` son lo acumulado al cierre de cada tramo, así
@@ -522,7 +583,9 @@ class CajaTurboService:
 
         entradas = {t: CERO for t in tramos}
         salidas = {t: CERO for t in tramos}
-        cambio_deuda = {t: CERO for t in tramos}
+        cambio_deuda: dict[date, dict[tuple[str, str], Decimal]] = {
+            t: defaultdict(lambda: CERO) for t in tramos
+        }
         rubros: dict[date, dict[str, Decimal]] = {t: defaultdict(lambda: CERO) for t in tramos}
         for h in hechos:
             t = inicio_del_tramo(h.fecha, granularidad)
@@ -531,15 +594,23 @@ class CajaTurboService:
                 entradas[t] += efecto
             elif efecto < CERO:
                 salidas[t] -= efecto
-            cambio_deuda[t] += efecto_en_deuda(h)
+            efecto_deuda = efecto_en_deuda(h)
+            if efecto_deuda != CERO:
+                cambio_deuda[t][_llave_de_deuda(h.contraparte, h.nombre, h.viaje_id)] += (
+                    efecto_deuda
+                )
             if h.tipo == HECHO_EGRESO:
                 rubros[t][h.rubro] += h.valor
 
         puntos: list[PuntoCajaTurbo] = []
-        saldo, deuda = caja_inicial, deuda_inicial
+        saldo = caja_inicial
+        por_llave: dict[tuple[str, str], Decimal] = defaultdict(lambda: CERO, deuda_inicial)
         for t in tramos:
             saldo += entradas[t] - salidas[t]
-            deuda += cambio_deuda[t]
+            for llave, cambio in cambio_deuda[t].items():
+                por_llave[llave] += cambio
+            # Lo que DEBE la turbo, como en `estado`: lo que le deben a ella no le resta
+            deuda = sum((v for v in por_llave.values() if v > CERO), CERO)
             puntos.append(
                 PuntoCajaTurbo(
                     periodo=t, entradas=entradas[t], salidas=salidas[t],
@@ -596,6 +667,17 @@ def _viaticos_que_se_le_deben(deudas: list[DeudaTurbo], nombre: str | None) -> s
     )
 
 
+def _saldo_por_llave(hechos: list[Hecho]) -> dict[tuple[str, str], Decimal]:
+    """El saldo de cada deuda (por contraparte) con esos hechos: la misma llave y el mismo
+    efecto que `deudas_de`, sin armar las filas."""
+    saldos: dict[tuple[str, str], Decimal] = defaultdict(lambda: CERO)
+    for hecho in hechos:
+        efecto = efecto_en_deuda(hecho)
+        if efecto != CERO:
+            saldos[_llave_de_deuda(hecho.contraparte, hecho.nombre, hecho.viaje_id)] += efecto
+    return dict(saldos)
+
+
 def _saldos(hechos: list[Hecho]) -> dict[tuple[str, str], DeudaTurbo]:
     return {_llave_de_deuda(d.contraparte, d.nombre, d.viaje_id): d for d in deudas_de(hechos)}
 
@@ -625,14 +707,16 @@ def sin_dejar_deudas_en_negativo(
     db.flush()  # la sesión no hace autoflush: sin esto la consulta no vería el cambio
     for vid in ids:
         for llave, deuda in _saldos(repo.hechos(None, vid)).items():
-            previo = antes[vid][llave].saldo if llave in antes[vid] else CERO
-            if deuda.saldo < min(previo, CERO):
+            # Sin los préstamos de la turbo a esa persona: con ellos el saldo puede ser
+            # negativo sin que nadie haya pagado de más (ver `se_le_debia`)
+            previo = se_le_debia(antes[vid][llave]) if llave in antes[vid] else CERO
+            if se_le_debia(deuda) < min(previo, CERO):
                 quien = a_quien_es(deuda.contraparte, deuda.nombre)
                 raise BusinessError(
                     f"No se puede hacer este cambio: {quien} la turbo ya le pagó "
                     f"{pesos(deuda.pagado)} y, sin esto, solo le quedaría debiendo "
-                    f"{pesos(deuda.prestado + deuda.gastos_pagados)}. Elimine primero "
-                    "los pagos que sobren"
+                    f"{pesos(deuda.prestado + deuda.gastos_pagados + deuda.pago_viajes)}. "
+                    "Elimine primero los pagos que sobren"
                 )
 
 
@@ -670,6 +754,8 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
                 raise BusinessError(
                     "Escriba el nombre del chofer"
                     if data["contraparte"] == CONTRAPARTE_CONDUCTOR
+                    else "Escriba el nombre de la persona"
+                    if data["contraparte"] == CONTRAPARTE_PERSONA
                     else "Escriba a qué proveedor se le paga (la bomba, el taller…): así "
                     "se sabe qué deuda baja"
                 )
@@ -681,7 +767,31 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
             # Se toma la cuenta ANTES de leer la deuda: ver `bloquear_cuenta`
             bloquear_cuenta(self.db, self.ctx, [data["vehiculo_id"]])
             self._exigir_que_se_deba(data)
+        elif data["tipo"] == MOV_DEVOLUCION:
+            bloquear_cuenta(self.db, self.ctx, [data["vehiculo_id"]])
+            self._exigir_que_le_deba(data)
         return super().crear(data)
+
+    def _exigir_que_le_deba(self, data: dict[str, Any]) -> None:
+        """Una devolución no puede superar lo que esa persona le debe a la turbo: lo
+        que le prestó menos lo que la turbo le debía a ella (a un chofer, el préstamo se
+        le descuenta de su pago; si ya se le descontó, no hay nada que devolver)."""
+        quien = quien_es(data["contraparte"], data["contraparte_nombre"])
+        deudas = deudas_de(self._caja().repo.hechos(None, data["vehiculo_id"]))
+        saldo = saldo_con(deudas, data["contraparte"], data["contraparte_nombre"])
+        debe = -saldo
+        if debe <= CERO:
+            if saldo > CERO:
+                raise BusinessError(
+                    f"{quien} no le debe nada a la turbo: es la turbo la que le debe "
+                    f"{pesos(saldo)}, ya descontado lo que se le prestó"
+                )
+            raise BusinessError(f"{quien} no le debe nada a la turbo")
+        if Decimal(data["valor"]) > debe:
+            raise BusinessError(
+                f"La devolución ({pesos(data['valor'])}) supera lo que {quien} le debe a "
+                f"la turbo ({pesos(debe)})"
+            )
 
     def _exigir_que_se_deba(self, data: dict[str, Any]) -> None:
         """Un pago no puede superar lo que la turbo debe: pagar de más no es devolver
@@ -696,7 +806,12 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
             _viaticos_que_se_le_deben(deudas, data["contraparte_nombre"])
             if data["contraparte"] == CONTRAPARTE_CONDUCTOR else ""
         )
-        if saldo <= CERO:
+        if saldo < CERO:
+            raise BusinessError(
+                f"La turbo no le debe nada {quien}: es al revés, le debe {pesos(-saldo)} a "
+                "la turbo (lo que se le prestó)"
+            )
+        if saldo == CERO:
             if viaticos:
                 raise BusinessError(
                     f"La turbo no le debe nada {quien} fuera de los viáticos. {viaticos}"
@@ -808,11 +923,26 @@ class MovimientoTurboService(BaseService[MovimientoTurbo]):
         que borrar los pagos que sobran. Lo demás (también un ajuste para cuadrar con el
         banco, que no toca ninguna deuda) se borra sin más: la caja vuelve a quedar como
         estaba antes de él."""
-        if obj.tipo != MOV_PRESTAMO:
+        if obj.tipo not in (MOV_PRESTAMO, MOV_PRESTAMO_DADO):
             return
         bloquear_cuenta(self.db, self.ctx, [obj.vehiculo_id])
         quien = a_quien_es(obj.contraparte, obj.contraparte_nombre)
-        saldo = self._caja().deuda_con(obj.vehiculo_id, obj.contraparte, obj.contraparte_nombre)
+        deuda = deuda_de(
+            deudas_de(self._caja().repo.hechos(None, obj.vehiculo_id)),
+            obj.contraparte, obj.contraparte_nombre,
+        )
+        if obj.tipo == MOV_PRESTAMO_DADO:
+            # Sin este préstamo, lo que devolvió sería plata que nadie le había prestado
+            if deuda is not None and deuda.devolvio > deuda.le_presto - Decimal(obj.valor):
+                nombre = quien_es(obj.contraparte, obj.contraparte_nombre)
+                raise BusinessError(
+                    f"No se puede eliminar este préstamo: {nombre} ya devolvió "
+                    f"{pesos(deuda.devolvio)} de lo que se le prestó. Elimine primero esas "
+                    "devoluciones"
+                )
+            return
+        # Sin contar lo que la turbo le prestó a esa persona (ver `se_le_debia`)
+        saldo = se_le_debia(deuda) if deuda is not None else CERO
         if saldo - Decimal(obj.valor) < CERO:
             raise BusinessError(
                 f"No se puede eliminar este préstamo: la turbo debe hoy {pesos(saldo)} "

@@ -100,9 +100,16 @@ MOV_PRESTAMO = "prestamo"  # entra a la caja; la turbo queda debiendo
 MOV_PAGO = "pago"  # sale de la caja; baja lo que la turbo debe
 MOV_APORTE = "aporte"  # entra a la caja; NO se devuelve (no es deuda)
 MOV_RETIRO = "retiro"  # sale de la caja; utilidades que se lleva la quesera
-TIPOS_MOVIMIENTO = (MOV_PRESTAMO, MOV_PAGO, MOV_APORTE, MOV_RETIRO)
+# Al revés: la turbo le PRESTA a alguien (sale de la caja) y esa persona le queda
+# debiendo; con un chofer, se le descuenta de lo que la turbo le debe a él (su pago, lo
+# que puso de su bolsillo). Cuando devuelve la plata, vuelve a entrar.
+MOV_PRESTAMO_DADO = "prestamo_dado"  # sale de la caja; esa persona le debe a la turbo
+MOV_DEVOLUCION = "devolucion"  # entra a la caja; baja lo que esa persona le debe
+TIPOS_MOVIMIENTO = (
+    MOV_PRESTAMO, MOV_PAGO, MOV_APORTE, MOV_RETIRO, MOV_PRESTAMO_DADO, MOV_DEVOLUCION,
+)
 # Los que mueven una deuda llevan contraparte; aporte y retiro son siempre de la quesera.
-TIPOS_CON_DEUDA = (MOV_PRESTAMO, MOV_PAGO)
+TIPOS_CON_DEUDA = (MOV_PRESTAMO, MOV_PAGO, MOV_PRESTAMO_DADO, MOV_DEVOLUCION)
 # AJUSTES PARA CUADRAR CON EL BANCO: cuando lo que hay de verdad en el banco no es lo que
 # dice la caja de Lactis (p. ej. al recibir la turbo con datos de otra persona), la
 # diferencia se anota aparte para que la caja quede en lo real. SOLO mueven la caja: no
@@ -126,11 +133,16 @@ CONTRAPARTE_ADMIN = "admin"
 # El proveedor al que se le quedó debiendo un egreso (lo fiado): una deuda por nombre, como
 # el chofer. A él solo se le PAGA: no le presta plata a la turbo ni le aporta ni le retira.
 CONTRAPARTE_PROVEEDOR = "proveedor"
+# Cualquier otra persona, por su nombre (sin directorio, como el chofer): a quien la
+# turbo le presta plata, o quien le presta a ella.
+CONTRAPARTE_PERSONA = "persona"
 CONTRAPARTES = (
     CONTRAPARTE_QUESERA, CONTRAPARTE_CONDUCTOR, CONTRAPARTE_ADMIN, CONTRAPARTE_PROVEEDOR,
+    CONTRAPARTE_PERSONA,
 )
-# Las que son una deuda por nombre (sin directorio): cada chofer y cada proveedor
-CONTRAPARTES_CON_NOMBRE = (CONTRAPARTE_CONDUCTOR, CONTRAPARTE_PROVEEDOR)
+# Las que son una deuda por nombre (sin directorio): cada chofer, cada proveedor y cada
+# otra persona
+CONTRAPARTES_CON_NOMBRE = (CONTRAPARTE_CONDUCTOR, CONTRAPARTE_PROVEEDOR, CONTRAPARTE_PERSONA)
 # La de un ajuste para cuadrar con el banco: no es de nadie. NO está en `CONTRAPARTES`
 # (nadie la escoge al registrar un movimiento) y ninguna deuda se arma con ella.
 CONTRAPARTE_NINGUNA = "ninguna"
@@ -205,6 +217,15 @@ class Vehiculo(TenantMixin, AuditMixin, Base):
     # odómetro mayor. La corrección manual va por el PUT del vehículo.
     odometro_actual: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=CERO)
     observaciones: Mapped[str | None] = mapped_column(String(500))
+    # Desde esta fecha (de salida del viaje) el pago del conductor NO sale de la caja el
+    # día de salida: se le queda debiendo (sale en «Lo que debe la turbo», a su nombre) y
+    # baja la caja cuando se le paga, p. ej. todo el mes de una vez. Null: como siempre,
+    # sale de la caja el día de salida. La utilidad del viaje es la misma en los dos casos.
+    pago_conductor_se_debe_desde: Mapped[date | None] = mapped_column(Date)
+
+    def pago_conductor_se_debe(self, fecha_salida: date | None) -> bool:
+        desde = self.pago_conductor_se_debe_desde
+        return desde is not None and fecha_salida is not None and fecha_salida >= desde
 
 
 class Viaje(TenantMixin, AuditMixin, Base):
@@ -236,12 +257,6 @@ class Viaje(TenantMixin, AuditMixin, Base):
     # calcula los viáticos de cada fila sin una consulta por viaje.
     viaticos: Mapped[list["ViajeViatico"]] = relationship(
         back_populates="viaje", lazy="selectin", order_by="ViajeViatico.fecha",
-    )
-    # Lo que la caja le ADELANTÓ al conductor de su pago de este viaje (ver
-    # `ViajeAdelantoConductor`). selectin, como los viáticos: la lista de viajes lo suma sin
-    # una consulta por fila.
-    adelantos_conductor: Mapped[list["ViajeAdelantoConductor"]] = relationship(
-        back_populates="viaje", lazy="selectin", order_by="ViajeAdelantoConductor.fecha",
     )
 
     # ------------------------------------------------- totales SIEMPRE calculados
@@ -338,16 +353,34 @@ class Viaje(TenantMixin, AuditMixin, Base):
         return self._gastos_pagados_por(PAGADOR_PROVEEDOR)
 
     @property
+    def pago_conductor_se_debe(self) -> bool:
+        """El pago de este conductor no salió de la caja al salir el viaje: se le queda
+        debiendo (su vehículo lo dice desde una fecha, ver
+        `Vehiculo.pago_conductor_se_debe_desde`) hasta que se le pague."""
+        return self.vehiculo is not None and self.vehiculo.pago_conductor_se_debe(
+            self.fecha_salida
+        )
+
+    @property
+    def pago_conductor_de_caja(self) -> Decimal:
+        """Lo que del pago del conductor salió de la caja el día de salida: todo, o nada
+        si se le queda debiendo."""
+        if self.pago_conductor_se_debe:
+            return CERO
+        return self.pago_conductor or CERO
+
+    @property
     def caja_del_viaje(self) -> Decimal:
         """Lo que el viaje le dejó (o le quitó) a la caja: lo cobrado menos lo que
-        salió de la caja (gastos pagados con ella, el pago del conductor y los viáticos
-        que se le entregaron) más lo que el conductor devolvió de esos viáticos. Lo que
-        puso otro o quedó fiado no sale de aquí. Puede ser negativo aunque la utilidad
-        sea buena: es el cobro que falta.
-            caja_del_viaje = total_cobrado - gastos_pagados_caja - pago_conductor
+        salió de la caja (gastos pagados con ella, el pago del conductor si no se le
+        quedó debiendo, y los viáticos que se le entregaron) más lo que el conductor
+        devolvió de esos viáticos. Lo que puso otro, quedó fiado o se le debe al conductor
+        no sale de aquí. Puede ser negativo aunque la utilidad sea buena: es el cobro que
+        falta.
+            caja_del_viaje = total_cobrado - gastos_pagados_caja - pago_conductor_de_caja
                              - viaticos_entregados + viaticos_devueltos"""
         return (
-            self.total_cobrado - self.gastos_pagados_caja - (self.pago_conductor or CERO)
+            self.total_cobrado - self.gastos_pagados_caja - self.pago_conductor_de_caja
             - self.viaticos_entregados + self.viaticos_devueltos
         )
 
@@ -407,28 +440,6 @@ class Viaje(TenantMixin, AuditMixin, Base):
         return bool(self.viaticos_vigentes) or any(
             g.pagado_por == PAGADOR_VIATICOS for g in self.gastos_vigentes
         )
-
-    # ------------------------------------------- los adelantos del pago al conductor
-    # El pago del conductor (`pago_conductor`) es lo que se le paga por el viaje y cuenta
-    # entero en la utilidad. Si la caja le ADELANTA una parte, esa parte sale de la caja el
-    # día del adelanto y solo el resto sale el día de salida (como siempre):
-    #   pago_conductor = adelantado_conductor + pago_conductor_restante
-    @property
-    def adelantos_conductor_vigentes(self) -> list["ViajeAdelantoConductor"]:
-        return [a for a in self.adelantos_conductor if a.deleted_at is None]
-
-    @property
-    def adelantado_conductor(self) -> Decimal:
-        """Lo que ya se le adelantó al conductor de su pago de este viaje."""
-        return sum((a.valor for a in self.adelantos_conductor_vigentes), CERO_PLATA)
-
-    @property
-    def pago_conductor_restante(self) -> Decimal:
-        """Lo que falta del pago del conductor: sale de la caja el día de salida. Nunca
-        negativo (el servidor no deja adelantar más que el pago ni bajar el pago por
-        debajo de lo adelantado)."""
-        resto = Decimal(self.pago_conductor or CERO) - self.adelantado_conductor
-        return resto.quantize(CERO_PLATA) if resto > CERO else CERO_PLATA
 
     # Para las listas: la placa y el alias sin otra vuelta a la base (lazy joined)
     @property
@@ -594,30 +605,6 @@ class ViajeViatico(TenantMixin, AuditMixin, Base):
     concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
 
     viaje: Mapped[Viaje] = relationship(back_populates="viaticos")
-
-
-class ViajeAdelantoConductor(TenantMixin, AuditMixin, Base):
-    """Una parte del pago del conductor de UN viaje que la caja le dio ANTES (un
-    adelanto). Sale de la caja el día del adelanto; el resto del pago sale el día de
-    salida, como siempre. No cambia la utilidad del viaje: el pago es el mismo, solo se
-    le dio en dos (o más) veces.
-
-    La suma de los adelantos vivos nunca pasa el `pago_conductor` del viaje (lo cuida el
-    servidor al adelantar y al editar el viaje). No se edita: se borra y se vuelve a
-    registrar (como un abono). Borrado lógico. Sin vehiculo_id propio: es el del viaje, y
-    a un viaje con adelantos no se le cambia el vehículo."""
-
-    __tablename__ = "viaje_adelantos_conductor"
-    __table_args__ = (
-        CheckConstraint("valor > 0", name="ck_viaje_adelantos_conductor_valor_positivo"),
-    )
-
-    viaje_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("viajes.id"), index=True)
-    fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
-    valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
-    concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
-
-    viaje: Mapped[Viaje] = relationship(back_populates="adelantos_conductor")
 
 
 class VehiculoMantenimiento(TenantMixin, AuditMixin, PagadoPorMixin, Base):
