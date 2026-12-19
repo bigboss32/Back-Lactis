@@ -10,11 +10,12 @@ API = "/api/v1/transporte"
 
 
 def _montar_operacion(client, headers):
-    """Vehículo + viaje con un flete a crédito, un gasto y un SOAT por vencer:
-    lo mínimo para que todos los reportes tengan números."""
+    """Vehículo (con una cuota mensual sin pagar) + viaje con un flete a crédito, un
+    gasto y un SOAT por vencer: lo mínimo para que todos los reportes tengan números."""
     r = client.post(
         f"{API}/vehiculos",
-        json={"placa": "ABC123", "nombre": "La Turbo", "tarifa_kilo": "1200"},
+        json={"placa": "ABC123", "nombre": "La Turbo", "tarifa_kilo": "1200",
+              "cuota_desde": "2026-07-15", "cuota_valor": "1500000"},
         headers=headers,
     )
     assert r.status_code == 201, r.text
@@ -174,12 +175,14 @@ def test_reportes_de_transporte_no_mezclan_empresas(client, base_datos):
     assert float(resumen_b["por_cobrar"]) == 0
     assert client.get(f"{API}/cartera", headers=headers_b).json() == []
     alertas_b = client.get(f"{API}/alertas", headers=headers_b).json()
-    assert alertas_b == {"documentos": [], "mantenimientos": []}
+    assert alertas_b == {"documentos": [], "mantenimientos": [], "cuotas": []}
 
     # Los números de A siguen siendo de A
     resumen_a = client.get(f"{API}/resumen-mensual?{rango}", headers=headers_a).json()
     assert float(resumen_a["por_cobrar"]) == 45_600
-    assert len(client.get(f"{API}/alertas", headers=headers_a).json()["documentos"]) == 1
+    alertas_a = client.get(f"{API}/alertas", headers=headers_a).json()
+    assert len(alertas_a["documentos"]) == 1
+    assert len(alertas_a["cuotas"]) == 1
 
 
 def test_superadmin_opera_transporte_por_empresa_con_header(client, base_datos):

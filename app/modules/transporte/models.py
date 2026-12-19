@@ -171,8 +171,16 @@ CATEGORIAS_GASTO = (
     "lavada",
     "parqueadero",
     "multa",
+    "cuota_turbo",
     "otros",
 )
+# LA CUOTA MENSUAL DE LA TURBO (la del crédito con que se compró): un gasto GENERAL del
+# vehículo, nunca de un viaje. Suma en la utilidad del mes y baja la caja como cualquier
+# gasto; el vehículo dice desde cuándo y por cuánto se paga (`Vehiculo.cuota_desde`) y las
+# alertas avisan cuando un mes se queda sin pagar.
+CATEGORIA_CUOTA = "cuota_turbo"
+# Días antes del vencimiento en que la cuota del mes empieza a sonar en la campana
+DIAS_AVISO_CUOTA = 5
 
 TIPOS_DOCUMENTO = ("soat", "tecnomecanica", "seguro", "impuesto", "otro")
 
@@ -222,6 +230,12 @@ class Vehiculo(TenantMixin, AuditMixin, Base):
     # baja la caja cuando se le paga, p. ej. todo el mes de una vez. Null: como siempre,
     # sale de la caja el día de salida. La utilidad del viaje es la misma en los dos casos.
     pago_conductor_se_debe_desde: Mapped[date | None] = mapped_column(Date)
+    # LA CUOTA MENSUAL (ver `CATEGORIA_CUOTA`). `cuota_desde` es el vencimiento de la
+    # primera cuota que vigila Lactis: su DÍA es el del vencimiento de cada mes (el 31 cae
+    # el último día de los meses cortos). Null: no hay cuota y nada avisa. `cuota_valor`
+    # es lo que se paga cada mes; solo propone la cifra al pagar (puede cambiar).
+    cuota_desde: Mapped[date | None] = mapped_column(Date)
+    cuota_valor: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
 
     def pago_conductor_se_debe(self, fecha_salida: date | None) -> bool:
         desde = self.pago_conductor_se_debe_desde

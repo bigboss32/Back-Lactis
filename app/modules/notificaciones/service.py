@@ -8,10 +8,12 @@ from sqlalchemy import select
 
 from app.common.service import BaseService
 from app.core.config import settings
+from app.core.fechas import hoy_colombia
 from app.core.pagination import PageParams
 from app.modules.empresas.models import Empresa
 from app.modules.inventario.repository import ProductoRepository
 from app.modules.notificaciones.models import (
+    TIPO_CUOTA_TURBO,
     TIPO_PAGOS_PENDIENTES,
     TIPO_SIN_LIQUIDAR,
     TIPO_STOCK_BAJO,
@@ -26,6 +28,7 @@ from app.modules.suscripcion.estado import (
     ESTADO_POR_VENCER,
     estado_suscripcion,
 )
+from app.modules.transporte.service import TransporteReporteService
 from app.modules.usuarios.models import Usuario
 from app.modules.ventas.models import Venta
 from app.utils.export import pesos
@@ -83,6 +86,7 @@ class NotificacionService(BaseService[Notificacion]):
             TIPO_PAGOS_PENDIENTES: self._alertas_pagos_pendientes(),
             TIPO_USUARIO_BLOQUEADO: self._alertas_usuarios_bloqueados(),
             TIPO_SUSCRIPCION_POR_VENCER: self._alertas_suscripcion(),
+            TIPO_CUOTA_TURBO: self._alertas_cuota_turbo(),
         }
         self.db.flush()
         return contadores
@@ -211,3 +215,30 @@ class NotificacionService(BaseService[Notificacion]):
             mensaje,
             f"suscripcion:{empresa.id}:{resultado.limite}",
         )
+
+    def _alertas_cuota_turbo(self) -> int:
+        """La cuota mensual de la turbo por vencer o sin pagar: la misma regla del aviso de
+        «Mantenimiento». La referencia lleva el vencimiento que falta: el del mes siguiente
+        vuelve a salir sin desduplicarse con este."""
+        alertas = TransporteReporteService(self.db, self.ctx)._alertas_de_cuota(
+            hoy_colombia(), None
+        )
+        emitidas = 0
+        for alerta in alertas:
+            vence = alerta.fecha_vencimiento.strftime("%d/%m/%Y")
+            nombre = alerta.vehiculo_nombre or alerta.vehiculo_placa
+            if alerta.estado == "vencido":
+                titulo = f"Cuota de {nombre} sin pagar"
+                mensaje = f"Venció el {vence}"
+            else:
+                titulo = f"Cuota de {nombre} por vencer"
+                mensaje = f"Vence el {vence}"
+            if alerta.valor_cuota is not None:
+                mensaje += f" ({pesos(alerta.valor_cuota)})"
+            if alerta.cuotas_sin_pagar > 1:
+                mensaje += f". Faltan {alerta.cuotas_sin_pagar} cuotas por pagar"
+            emitidas += self._emitir(
+                TIPO_CUOTA_TURBO, titulo, mensaje,
+                f"cuota_turbo:{alerta.vehiculo_id}:{alerta.fecha_vencimiento}",
+            )
+        return emitidas

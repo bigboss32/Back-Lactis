@@ -11,6 +11,8 @@ TIPO_SIN_LIQUIDAR = "proveedores_sin_liquidar"
 TIPO_PAGOS_PENDIENTES = "pagos_pendientes"
 TIPO_USUARIO_BLOQUEADO = "usuario_bloqueado"
 TIPO_SUSCRIPCION_POR_VENCER = "suscripcion_por_vencer"
+# La cuota mensual de la turbo por vencer o sin pagar (ver transporte `_alertas_de_cuota`)
+TIPO_CUOTA_TURBO = "cuota_turbo"
 # Respaldo en la campanita de lo que el bot de Telegram necesita que el dueño haga
 # (reenvíos, preguntas vencidas, fin de viaje, cambio de Telegram): por si el aviso por
 # Telegram no le llegó. Una por usuario, nunca para toda la empresa.

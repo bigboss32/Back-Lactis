@@ -2,9 +2,10 @@
 cartera con abonos por servicio, gastos del vehículo, mantenimientos y
 documentos legales con alertas. Libro independiente de contabilidad.
 """
+import calendar
 import uuid
 from contextlib import AbstractContextManager, nullcontext
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -32,7 +33,9 @@ from app.modules.transporte.caja_service import (
     sin_dejar_deudas_en_negativo,
 )
 from app.modules.transporte.models import (
+    CATEGORIA_CUOTA,
     COBRO_POR_KILO,
+    DIAS_AVISO_CUOTA,
     COBRO_PRECIO_FIJO,
     ESTADO_SERVICIO_ANULADA,
     ESTADO_SERVICIO_INTERNO,
@@ -74,6 +77,7 @@ from app.modules.transporte.repository import (
 )
 from app.modules.transporte.schemas import (
     AbonoFleteRead,
+    AlertaCuota,
     AlertaDocumento,
     AlertaMantenimiento,
     AlertasTransporte,
@@ -1141,6 +1145,30 @@ class ViajeServicioService(BaseService[ViajeServicio]):
         return servicio
 
 
+MENSAJE_CUOTA_EN_VIAJE = (
+    "La cuota de la turbo es un gasto general del vehículo: no va en un viaje"
+)
+
+
+def _vencimiento_en(anio: int, mes: int, dia: int) -> date:
+    """El día `dia` de ese mes, o el último si el mes es más corto (la cuota del 31 vence
+    el 28 o 29 de febrero y el 30 en los meses de 30)."""
+    return date(anio, mes, min(dia, calendar.monthrange(anio, mes)[1]))
+
+
+def vencimientos_de_cuota(desde: date, hasta: date) -> list[date]:
+    """Los vencimientos de la cuota mensual que empezó en `desde` (incluido) y caen en o
+    antes de `hasta`, del más viejo al más nuevo. Cada mes vence el día de `desde`."""
+    fechas: list[date] = []
+    anio, mes = desde.year, desde.month
+    while True:
+        vence = _vencimiento_en(anio, mes, desde.day)
+        if vence > hasta:
+            return fechas
+        fechas.append(vence)
+        anio, mes = (anio + 1, 1) if mes == 12 else (anio, mes + 1)
+
+
 class VehiculoGastoService(BaseService[VehiculoGasto]):
     repository_cls = VehiculoGastoRepository
     modulo = "transporte"
@@ -1179,6 +1207,9 @@ class VehiculoGastoService(BaseService[VehiculoGasto]):
                 )
             if viaje.vehiculo_id != vehiculo.id:
                 raise BusinessError("El gasto debe ser del mismo vehículo del viaje")
+            categoria = data.get("categoria") or (actual.categoria if actual else None)
+            if categoria == CATEGORIA_CUOTA:
+                raise BusinessError(MENSAJE_CUOTA_EN_VIAJE)
         return vehiculo
 
     def _conductor_de(self, viaje_id: uuid.UUID | None) -> str | None:
@@ -1707,4 +1738,40 @@ class TransporteReporteService:
                     estado="vencido" if vencido else "por_vencer",
                 )
             )
-        return AlertasTransporte(documentos=documentos, mantenimientos=mantenimientos)
+        return AlertasTransporte(
+            documentos=documentos, mantenimientos=mantenimientos,
+            cuotas=self._alertas_de_cuota(hoy, vehiculo_id),
+        )
+
+    def _alertas_de_cuota(self, hoy: date, vehiculo_id: uuid.UUID | None) -> list[AlertaCuota]:
+        """La cuota mensual de cada vehículo que la tiene: suena desde `DIAS_AVISO_CUOTA`
+        días antes del vencimiento mientras no se haya pagado.
+
+        Se CUENTA: las cuotas que ya vencieron (o vencen en esos días) desde `cuota_desde`
+        contra los pagos anotados (gastos `cuota_turbo`) desde el primer día de ese mes. Si
+        hay menos pagos que cuotas, faltan las más nuevas: la más vieja de las que faltan
+        es la que hay que pagar primero. Así un mes pagado tarde, o dos cuotas de una vez,
+        cuadran igual."""
+        alertas: list[AlertaCuota] = []
+        for vehiculo in self.vehiculos.con_cuota(vehiculo_id):
+            desde = vehiculo.cuota_desde
+            vencidas = vencimientos_de_cuota(desde, hoy + timedelta(days=DIAS_AVISO_CUOTA))
+            pagadas = self.gastos.cuotas_pagadas(vehiculo.id, desde.replace(day=1))
+            faltan = vencidas[pagadas:]
+            if not faltan:
+                continue
+            restantes = (faltan[0] - hoy).days
+            alertas.append(
+                AlertaCuota(
+                    vehiculo_id=vehiculo.id,
+                    vehiculo_placa=vehiculo.placa,
+                    vehiculo_nombre=vehiculo.nombre,
+                    fecha_vencimiento=faltan[0],
+                    dias_restantes=restantes,
+                    cuotas_sin_pagar=len(faltan),
+                    valor_cuota=vehiculo.cuota_valor,
+                    estado="vencido" if restantes < 0 else "por_vencer",
+                )
+            )
+        alertas.sort(key=lambda alerta: alerta.dias_restantes)
+        return alertas

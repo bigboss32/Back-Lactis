@@ -19,6 +19,7 @@ CategoriaGastoVehiculo = Literal[
     "lavada",
     "parqueadero",
     "multa",
+    "cuota_turbo",
     "otros",
 ]
 TipoDocumento = Literal["soat", "tecnomecanica", "seguro", "impuesto", "otro"]
@@ -72,6 +73,10 @@ class VehiculoCreate(BaseSchema):
     # Desde qué fecha de salida el pago del conductor se le queda debiendo (no sale de la
     # caja al salir el viaje); null = sale de la caja el día de salida, como siempre
     pago_conductor_se_debe_desde: date | None = None
+    # La cuota mensual de la turbo: vencimiento de la primera cuota que vigila Lactis (su
+    # día es el de cada mes) y cuánto se paga. Null: no hay cuota
+    cuota_desde: date | None = None
+    cuota_valor: PlataPositiva | None = None
 
 
 class VehiculoUpdate(BaseSchema):
@@ -86,6 +91,8 @@ class VehiculoUpdate(BaseSchema):
     odometro_actual: Decimal | None = Field(default=None, ge=0)
     observaciones: str | None = Field(default=None, max_length=500)
     pago_conductor_se_debe_desde: date | None = None
+    cuota_desde: date | None = None
+    cuota_valor: PlataPositiva | None = None
     estado: str | None = None
 
 
@@ -100,6 +107,8 @@ class VehiculoRead(TenantRead):
     odometro_actual: Decimal
     observaciones: str | None
     pago_conductor_se_debe_desde: date | None = None
+    cuota_desde: date | None = None
+    cuota_valor: Decimal | None = None
 
 
 # --------------------------------------------------------------------- abonos
@@ -588,6 +597,22 @@ class AlertaMantenimiento(BaseSchema):
     estado: str  # 'vencido' | 'por_vencer'
 
 
+class AlertaCuota(BaseSchema):
+    """La cuota mensual de un vehículo que está por vencer o se quedó sin pagar."""
+
+    vehiculo_id: uuid.UUID
+    vehiculo_placa: str
+    vehiculo_nombre: str | None
+    # La más vieja de las que faltan: la que hay que pagar primero
+    fecha_vencimiento: date
+    dias_restantes: int  # negativo = ya se pasó
+    # Cuántas cuotas faltan por pagar, contando la que está por vencer
+    cuotas_sin_pagar: int
+    valor_cuota: Decimal | None
+    estado: str  # 'vencido' | 'por_vencer'
+
+
 class AlertasTransporte(BaseSchema):
     documentos: list[AlertaDocumento] = []
     mantenimientos: list[AlertaMantenimiento] = []
+    cuotas: list[AlertaCuota] = []

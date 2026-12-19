@@ -7,6 +7,7 @@ from sqlalchemy import and_, case, func, literal, or_, select
 from app.common.repository import BaseRepository
 from app.modules.clientes.models import Cliente
 from app.modules.transporte.models import (
+    CATEGORIA_CUOTA,
     ESTADO_SERVICIO_ANULADA,
     ESTADO_SERVICIO_INTERNO,
     ESTADO_SERVICIO_PARCIAL,
@@ -36,6 +37,13 @@ def clave_nombre(columna):
 class VehiculoRepository(BaseRepository[Vehiculo]):
     model = Vehiculo
     search_fields = ("placa", "nombre", "marca")
+
+    def con_cuota(self, vehiculo_id: uuid.UUID | None = None) -> list[Vehiculo]:
+        """Los vehículos vivos con cuota mensual que vigilar (`cuota_desde` puesta)."""
+        stmt = self.base_query().where(Vehiculo.cuota_desde.is_not(None))
+        if vehiculo_id is not None:
+            stmt = stmt.where(Vehiculo.id == vehiculo_id)
+        return list(self.db.scalars(stmt.order_by(Vehiculo.placa)).all())
 
 
 class ViajeRepository(BaseRepository[Viaje]):
@@ -316,6 +324,23 @@ class VehiculoGastoRepository(BaseRepository[VehiculoGasto]):
         if vehiculo_id is not None:
             criterios.append(VehiculoGasto.vehiculo_id == vehiculo_id)
         return criterios
+
+    def cuotas_pagadas(self, vehiculo_id: uuid.UUID, desde: date) -> int:
+        """Cuántos pagos de la cuota mensual (gastos vivos con `CATEGORIA_CUOTA`) tiene el
+        vehículo con fecha desde `desde`. Se cuentan, no se casan con un mes: la cuota
+        pagada tarde o dos de una vez cuentan igual."""
+        return int(
+            self.db.scalar(
+                select(func.count(VehiculoGasto.id)).where(
+                    VehiculoGasto.empresa_id == self.empresa_id,
+                    VehiculoGasto.deleted_at.is_(None),
+                    VehiculoGasto.vehiculo_id == vehiculo_id,
+                    VehiculoGasto.categoria == CATEGORIA_CUOTA,
+                    VehiculoGasto.fecha >= desde,
+                )
+            )
+            or 0
+        )
 
     def por_categoria_periodo(
         self, desde: date, hasta: date, vehiculo_id: uuid.UUID | None = None
