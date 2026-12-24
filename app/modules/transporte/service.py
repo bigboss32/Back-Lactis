@@ -151,10 +151,18 @@ def mensaje_anular_con_gastos_de_viaticos(
     )
 
 
-def mensaje_eliminar_viaje_anulado_con_viaticos(conductor: str, entregado: Decimal) -> str:
+def mensaje_eliminar_viaje_anulado_con_viaticos(
+    conductor: str, entregado: Decimal, pasado: Decimal = CERO
+) -> str:
     """Un viaje ANULADO con viáticos no se puede eliminar, y sus viáticos ya no se tocan
     (el viaje anulado es de solo lectura): mandarlo a «Viáticos del viaje» sería un
     camino que el servidor siempre cierra."""
+    if pasado > CERO:
+        return (
+            f"Este viaje está anulado, pero a {conductor} se le entregaron {pesos(entregado)} "
+            f"de viáticos y {pesos(pasado)} pasaron a otro viaje. Por eso el viaje no se puede "
+            "eliminar: esa cuenta quedaría sin explicación"
+        )
     return (
         f"Este viaje está anulado, pero a {conductor} se le entregaron {pesos(entregado)} de "
         "viáticos y los devolvió: esa plata sí pasó por la caja en sus fechas. Por eso el "
@@ -563,6 +571,7 @@ class ViajeService(BaseService[Viaje]):
                     mensaje_eliminar_viaje_anulado_con_viaticos(
                         normalizar_nombre(obj.conductor_nombre) or "el conductor",
                         obj.viaticos_entregados,
+                        obj.viaticos_pasados,
                     )
                 )
             raise BusinessError(MENSAJE_ELIMINAR_VIAJE_CON_VIATICOS)

@@ -17,6 +17,7 @@ from app.modules.transporte.viaticos_schemas import (
     ViaticoMovimientoCreate,
     ViaticoMovimientoRead,
     ViaticosDelViaje,
+    ViaticoTraspasoCreate,
 )
 from app.modules.transporte.viaticos_service import ViaticosService
 
@@ -66,9 +67,25 @@ def devolver_viaticos(
     return ViaticosService(db, ctx).devolver(viaje_id, payload)
 
 
+@router.post(
+    f"{BASE}/traspasos", response_model=ViaticoMovimientoRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Pasar los viáticos que sobraron de este viaje a otro posterior del mismo "
+            "conductor (la caja no cambia)",
+)
+def traspasar_viaticos(
+    viaje_id: uuid.UUID,
+    payload: ViaticoTraspasoCreate,
+    db: DbSession,
+    ctx: RequestContext = Depends(require_permission("transporte", "crear")),
+) -> ViaticoMovimientoRead:
+    return ViaticosService(db, ctx).traspasar(viaje_id, payload)
+
+
 @router.delete(
     f"{BASE}/movimientos/{{movimiento_id}}", status_code=status.HTTP_204_NO_CONTENT,
-    summary="Eliminar una entrega o una devolución de viáticos",
+    summary="Eliminar una entrega o una devolución de viáticos (lo que pasó de un viaje a "
+            "otro se elimina en los dos)",
 )
 def eliminar_movimiento_viaticos(
     viaje_id: uuid.UUID,

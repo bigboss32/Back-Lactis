@@ -58,8 +58,13 @@ REVISION = "d6b1f4a8c3e7"
 ANTERIOR = "a4d9e7c2b8f1"
 
 
-def _cargar_migracion():
-    ruta = BACK / "alembic" / "versions" / f"{REVISION}_viaticos_del_viaje.py"
+def _cargar_traspasos():
+    """La que después le agregó `traspaso_id` a esta misma tabla: el modelo de hoy la tiene."""
+    return _cargar_migracion("b8d3f6a1c9e2_viaticos_que_pasan_a_otro_viaje.py")
+
+
+def _cargar_migracion(archivo=f"{REVISION}_viaticos_del_viaje.py"):
+    ruta = BACK / "alembic" / "versions" / archivo
     spec = importlib.util.spec_from_file_location("migracion_viaticos_del_viaje", ruta)
     modulo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(modulo)
@@ -213,6 +218,7 @@ def test_la_tabla_de_la_migracion_es_la_del_modelo(base_vieja):
     """Si el modelo y la migración difieren, producción (alembic) y las pruebas (create_all)
     hablan de tablas distintas: el error aparece recién en Render, con plata real."""
     _correr(base_vieja, _cargar_migracion().upgrade)
+    _correr(base_vieja, _cargar_traspasos().upgrade)
     de_la_migracion = {c[0]: c for c in _columnas(base_vieja, TABLA)}
     del_modelo = {c.name: c for c in ViajeViatico.__table__.columns}
     assert set(de_la_migracion) == set(del_modelo), (
@@ -238,6 +244,7 @@ def test_la_tabla_de_la_migracion_es_la_del_modelo(base_vieja):
 
 def test_despues_del_upgrade_el_orm_guarda_y_lee_y_la_base_cuida_los_valores(base_vieja):
     _correr(base_vieja, _cargar_migracion().upgrade)
+    _correr(base_vieja, _cargar_traspasos().upgrade)
     sesion = sessionmaker(bind=base_vieja, expire_on_commit=False)()
     try:
         viaje = sesion.query(Viaje).one()

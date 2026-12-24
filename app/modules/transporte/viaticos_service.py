@@ -18,6 +18,9 @@ LAS REGLAS:
   · sin conductor no hay viáticos (a él se le entregan);
   · con el viaje EN CURSO o FINALIZADO se puede todo (el conductor rinde cuentas al volver,
     que es cuando se finaliza); con el viaje ANULADO, nada;
+  · lo que sobra de un viaje se puede PASAR a otro posterior del mismo conductor en la
+    misma turbo: una devolución en uno y una entrega en el otro, con el mismo
+    `traspaso_id`, el mismo día y el mismo valor. Se registran y se borran juntas;
   · una devolución nunca deja, en ningún día con devoluciones, devuelto más de lo que el
     conductor tenía sin gastar ese día; borrar una entrega tampoco (`_primer_dia_de_mas`).
     Los gastos no pasan por esta regla: un gasto anotado tarde, con fecha anterior a una
@@ -33,11 +36,13 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import UploadFile
+from sqlalchemy import select
 
 from app.common.repository import BaseRepository
 from app.common.service import BaseService
 from app.core.exceptions import BusinessError, ConflictError, ForbiddenError, NotFoundError
 from app.core.fechas import hoy_colombia
+from app.modules.transporte.caja_repository import clave_de_nombre
 from app.modules.transporte.caja_service import bloquear_cuenta, normalizar_nombre
 from app.modules.transporte.models import (
     CATEGORIA_VIATICOS,
@@ -54,11 +59,13 @@ from app.modules.transporte.repository import ViajeRepository
 from app.modules.transporte.schemas import VehiculoGastoRead
 from app.modules.transporte.service import VehiculoGastoService
 from app.modules.transporte.viaticos_schemas import (
+    ViajeParaTraspaso,
     ViaticoGastoCreate,
     ViaticoGastoUpdate,
     ViaticoMovimientoCreate,
     ViaticoMovimientoRead,
     ViaticosDelViaje,
+    ViaticoTraspasoCreate,
 )
 from app.utils.export import pesos
 
@@ -70,6 +77,16 @@ MENSAJE_VIATICOS_SIN_CONDUCTOR = (
 MENSAJE_ENTREGA_FUTURA = "La fecha de la entrega no puede ser futura"
 MENSAJE_GASTO_VIATICO_FUTURO = "La fecha del gasto no puede ser futura"
 MENSAJE_DEVOLUCION_FUTURA = "La fecha de la devolución no puede ser futura"
+MENSAJE_TRASPASO_FUTURO = "La fecha en que se pasó la plata no puede ser futura"
+MENSAJE_TRASPASO_DESTINO_NO_ENCONTRADO = "El viaje al que se pasa la plata no existe"
+MENSAJE_TRASPASO_OTRA_TURBO = (
+    "Los viáticos solo se pueden pasar a otro viaje de la misma turbo"
+)
+MENSAJE_TRASPASO_OTRO_CONDUCTOR = (
+    "Los viáticos solo se pueden pasar a otro viaje del mismo conductor: es quien tiene la "
+    "plata"
+)
+MENSAJE_TRASPASO_NO_POSTERIOR = "Los viáticos solo se pueden pasar a un viaje posterior"
 MENSAJE_FALTA_EN_QUE = "Escriba en qué se gastó (almuerzo, hotel, parqueadero…)"
 MENSAJE_VIATICOS_VIAJE_ANULADO = "El viaje está anulado: sus viáticos ya no se modifican"
 MENSAJE_VIAJE_CAMBIO = "El viaje cambió mientras se guardaba: intente de nuevo"
@@ -89,17 +106,19 @@ def _el_dia(fecha: date) -> str:
     return fecha.strftime("%d/%m/%Y")
 
 
-def mensaje_devolucion_de_mas(conductor: str, dia: date, tenia: Decimal, valor: Decimal) -> str:
+def mensaje_devolucion_de_mas(
+    conductor: str, dia: date, tenia: Decimal, valor: Decimal, verbo: str = "devolver"
+) -> str:
     """Lo que se dice cuando la devolución quedaría mayor que lo que el conductor tenía sin
     gastar el día `dia` (el primero que falla). `tenia` es lo de ANTES de esta devolución,
     al cierre de ese día y según lo anotado."""
     if tenia <= 0:
         return (
-            f"No se puede devolver {pesos(valor)}: según lo anotado, al {_el_dia(dia)} "
+            f"No se puede {verbo} {pesos(valor)}: según lo anotado, al {_el_dia(dia)} "
             f"{conductor} no tenía viáticos sin gastar de este viaje"
         )
     return (
-        f"No se puede devolver {pesos(valor)}: según lo anotado, al {_el_dia(dia)} "
+        f"No se puede {verbo} {pesos(valor)}: según lo anotado, al {_el_dia(dia)} "
         f"{conductor} tenía {pesos(tenia)} de viáticos sin gastar"
     )
 
@@ -110,6 +129,24 @@ def mensaje_entrega_que_deja_devuelto_de_mas(conductor: str, dia: date) -> str:
         f"sería mayor que lo que {conductor} tenía sin gastar. Elimine primero esa "
         "devolución"
     )
+
+
+def mensaje_traspaso_que_no_se_puede_quitar(
+    conductor: str, dia: date, numero: int, salio_a_otro: bool
+) -> str:
+    """Quitar el traspaso le quita la entrega al viaje `numero`, que ya devolvió esa plata (o
+    la pasó a otro viaje, si `salio_a_otro`) el día `dia`."""
+    que = "lo que pasó a otro viaje" if salio_a_otro else "la devolución"
+    eliminar = "ese paso" if salio_a_otro else "esa devolución"
+    return (
+        f"No se puede eliminar: en el viaje Nº {numero}, sin esta plata, {que} el "
+        f"{_el_dia(dia)} sería mayor que lo que {conductor} tenía sin gastar. Elimine "
+        f"primero {eliminar} en ese viaje"
+    )
+
+
+def mensaje_traspaso_con_viaje_anulado(numero: int) -> str:
+    return f"El viaje Nº {numero} está anulado: sus viáticos ya no se modifican"
 
 
 # ------------------------------------------------------------- la regla del día
@@ -253,6 +290,7 @@ class ViaticosService:
         """Sin candado: solo lee. Todo sale de las propiedades del viaje."""
         viaje = self.viajes.get_or_fail(viaje_id)
         movimientos = sorted(viaje.viaticos_vigentes, key=_orden)
+        otras = self._otras_mitades(viaje)
         gastos = sorted(
             (g for g in viaje.gastos_vigentes if g.pagado_por == PAGADOR_VIATICOS), key=_orden
         )
@@ -275,22 +313,133 @@ class ViaticosService:
             puesto_de_mas=viaje.viaticos_puesto_de_mas,
             movimientos=[
                 ViaticoMovimientoRead.model_validate(m).model_copy(
-                    update={"motivo_para_no_eliminar": self._motivo_para_no_eliminar(viaje, m)}
+                    update=self._lo_del_traspaso(viaje, m, otras)
+                    | {"motivo_para_no_eliminar": self._motivo(viaje, m, otras)}
                 )
                 for m in movimientos
             ],
             gastos=[VehiculoGastoRead.model_validate(g) for g in gastos],
             viaticos_como_gasto_normal=como_gasto_normal,
+            recibido=viaje.viaticos_recibidos, pasado=viaje.viaticos_pasados,
+            siguiente=self._siguiente(viaje), anterior=self._anterior(viaje),
         )
 
+    # --------------------------------------------- pasar lo que sobró a otro viaje
+    @staticmethod
+    def _posicion(viaje: Viaje) -> tuple[date, int]:
+        return (viaje.fecha_salida, viaje.numero)
+
+    def _del_mismo_conductor(self, viaje: Viaje) -> list[Viaje]:
+        """Los demás viajes sin anular de la misma turbo y el mismo conductor, en orden."""
+        quien = clave_de_nombre(viaje.conductor_nombre)
+        if viaje.estado == ESTADO_VIAJE_ANULADO or not quien:
+            return []
+        otros = self.db.scalars(
+            self.viajes.base_query().where(
+                Viaje.vehiculo_id == viaje.vehiculo_id,
+                Viaje.id != viaje.id,
+                Viaje.estado != ESTADO_VIAJE_ANULADO,
+            )
+        ).all()
+        return sorted(
+            (v for v in otros if clave_de_nombre(v.conductor_nombre) == quien),
+            key=self._posicion,
+        )
+
+    @staticmethod
+    def _para_traspaso(otro: Viaje, origen: Viaje, destino: Viaje) -> ViajeParaTraspaso:
+        # Desde el último movimiento del origen lo que sobra es todo su saldo; y la plata
+        # llega al destino el día en que sale, si ya salió
+        ultimo = max((fecha for fecha, _ in _eventos(origen)), default=origen.fecha_salida)
+        return ViajeParaTraspaso(
+            viaje_id=otro.id, numero=otro.numero, origen=otro.origen, destino=otro.destino,
+            fecha_salida=otro.fecha_salida, por_devolver=otro.viaticos_por_devolver,
+            fecha_sugerida=min(hoy_colombia(), max(ultimo, destino.fecha_salida)),
+        )
+
+    def _siguiente(self, viaje: Viaje) -> ViajeParaTraspaso | None:
+        for otro in self._del_mismo_conductor(viaje):
+            if self._posicion(otro) > self._posicion(viaje):
+                return self._para_traspaso(otro, viaje, otro)
+        return None
+
+    def _anterior(self, viaje: Viaje) -> ViajeParaTraspaso | None:
+        for otro in reversed(self._del_mismo_conductor(viaje)):
+            if (
+                self._posicion(otro) < self._posicion(viaje)
+                and otro.viaticos_por_devolver > CERO_PLATA
+            ):
+                return self._para_traspaso(otro, otro, viaje)
+        return None
+
+    def _otras_mitades(self, viaje: Viaje) -> dict[uuid.UUID, ViajeViatico]:
+        """Por cada traspaso de este viaje, la fila que quedó en el otro."""
+        ids = {m.traspaso_id for m in viaje.viaticos_vigentes if m.traspaso_id is not None}
+        if not ids:
+            return {}
+        filas = self.db.scalars(
+            select(ViajeViatico).where(
+                ViajeViatico.empresa_id == self.ctx.empresa_id,
+                ViajeViatico.traspaso_id.in_(ids),
+                ViajeViatico.viaje_id != viaje.id,
+                ViajeViatico.deleted_at.is_(None),
+            )
+        ).all()
+        return {f.traspaso_id: f for f in filas}
+
+    @staticmethod
+    def _lo_del_traspaso(
+        viaje: Viaje, movimiento: ViajeViatico, otras: dict[uuid.UUID, ViajeViatico]
+    ) -> dict[str, Any]:
+        otra = otras.get(movimiento.traspaso_id)
+        if otra is None:
+            return {}
+        return {"traspaso_viaje_id": otra.viaje_id, "traspaso_viaje_numero": otra.viaje.numero}
+
+    def traspasar(self, viaje_id: uuid.UUID, payload: ViaticoTraspasoCreate) -> ViajeViatico:
+        """Lo que sobró de este viaje pasa a otro posterior del mismo conductor. Las dos
+        mitades se guardan en la misma transacción, con la cuenta de la turbo tomada (es la
+        misma para los dos viajes). La caja no cambia ningún día."""
+        viaje = self._tomar_viaje(viaje_id)
+        self._exigir_no_anulado(viaje)
+        self._exigir_conductor(viaje)
+        self._exigir_no_futura(payload.fecha, MENSAJE_TRASPASO_FUTURO)
+        destino = self.db.scalars(
+            self.viajes.base_query()
+            .where(Viaje.id == payload.destino_viaje_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if destino is None:
+            raise NotFoundError(MENSAJE_TRASPASO_DESTINO_NO_ENCONTRADO)
+        if destino.vehiculo_id != viaje.vehiculo_id:
+            raise BusinessError(MENSAJE_TRASPASO_OTRA_TURBO)
+        if destino.estado == ESTADO_VIAJE_ANULADO:
+            raise BusinessError(mensaje_traspaso_con_viaje_anulado(destino.numero))
+        if clave_de_nombre(destino.conductor_nombre) != clave_de_nombre(viaje.conductor_nombre):
+            raise BusinessError(MENSAJE_TRASPASO_OTRO_CONDUCTOR)
+        if self._posicion(destino) <= self._posicion(viaje):
+            raise BusinessError(MENSAJE_TRASPASO_NO_POSTERIOR)
+        self._exigir_que_alcance(viaje, payload, "pasar")
+        traspaso_id = uuid.uuid4()
+        sale = self._registrar(viaje, TIPO_VIATICO_DEVOLUCION, payload, traspaso_id)
+        self._registrar(destino, TIPO_VIATICO_ENTREGA, payload, traspaso_id)
+        return sale
+
     # ------------------------------------------------------ entregas y devoluciones
-    def _registrar(self, viaje: Viaje, tipo: str, payload: ViaticoMovimientoCreate) -> ViajeViatico:
+    def _registrar(
+        self,
+        viaje: Viaje,
+        tipo: str,
+        payload: ViaticoMovimientoCreate | ViaticoTraspasoCreate,
+        traspaso_id: uuid.UUID | None = None,
+    ) -> ViajeViatico:
         movimiento = self.movimientos.crear({
             "viaje_id": viaje.id,
             "tipo": tipo,
             "fecha": payload.fecha,
             "valor": payload.valor,
             "concepto": normalizar_nombre(payload.concepto) or None,
+            "traspaso_id": traspaso_id,
         })
         self.db.expire(viaje, ["viaticos"])  # la colección ya cargada no lo trae
         return movimiento
@@ -311,6 +460,12 @@ class ViaticosService:
         self._exigir_no_anulado(viaje)
         self._exigir_conductor(viaje)
         self._exigir_no_futura(payload.fecha, MENSAJE_DEVOLUCION_FUTURA)
+        self._exigir_que_alcance(viaje, payload, "devolver")
+        return self._registrar(viaje, TIPO_VIATICO_DEVOLUCION, payload)
+
+    def _exigir_que_alcance(
+        self, viaje: Viaje, payload: ViaticoMovimientoCreate | ViaticoTraspasoCreate, verbo: str
+    ) -> None:
         valor = Decimal(payload.valor)
         antes = _eventos(viaje)
         despues = [*antes, (payload.fecha, -valor)]
@@ -320,10 +475,9 @@ class ViaticosService:
             dia, saldo_antes = falla
             raise BusinessError(
                 mensaje_devolucion_de_mas(
-                    self._conductor(viaje), dia, max(saldo_antes, CERO_PLATA), valor
+                    self._conductor(viaje), dia, max(saldo_antes, CERO_PLATA), valor, verbo
                 )
             )
-        return self._registrar(viaje, TIPO_VIATICO_DEVOLUCION, payload)
 
     @classmethod
     def _motivo_para_no_eliminar(cls, viaje: Viaje, movimiento: ViajeViatico) -> str | None:
@@ -335,22 +489,66 @@ class ViaticosService:
             return MENSAJE_VIATICOS_VIAJE_ANULADO
         if movimiento.tipo != TIPO_VIATICO_ENTREGA:
             return None
+        falla = cls._dia_que_falla_sin(viaje, movimiento)
+        if falla is None:
+            return None
+        if cls._solo_paso_a_otro(viaje, falla):
+            return mensaje_traspaso_que_no_se_puede_quitar(
+                cls._conductor(viaje), falla, viaje.numero, True
+            )
+        return mensaje_entrega_que_deja_devuelto_de_mas(cls._conductor(viaje), falla)
+
+    @staticmethod
+    def _solo_paso_a_otro(viaje: Viaje, dia: date) -> bool:
+        """¿Lo que salió ese día fue todo a otro viaje (ninguna devolución a la caja)?"""
+        return all(
+            m.traspaso_id is not None for m in viaje.viaticos_vigentes
+            if m.tipo == TIPO_VIATICO_DEVOLUCION and m.fecha == dia
+        )
+
+    @staticmethod
+    def _dia_que_falla_sin(viaje: Viaje, movimiento: ViajeViatico) -> date | None:
         antes = _eventos(viaje)
         despues = list(antes)
         despues.remove((movimiento.fecha, Decimal(movimiento.valor)))
         falla = _primer_dia_de_mas(antes, despues, _dias_con_devolucion(viaje, movimiento.fecha))
-        if falla is None:
+        return None if falla is None else falla[0]
+
+    @classmethod
+    def _motivo(
+        cls, viaje: Viaje, movimiento: ViajeViatico, otras: dict[uuid.UUID, ViajeViatico]
+    ) -> str | None:
+        """El motivo de un movimiento cualquiera. El de un traspaso mira los DOS viajes:
+        quitarlo le quita la entrega al que recibió la plata."""
+        otra = otras.get(movimiento.traspaso_id)
+        if otra is None or viaje.estado == ESTADO_VIAJE_ANULADO:
+            return cls._motivo_para_no_eliminar(viaje, movimiento)
+        if otra.viaje.estado == ESTADO_VIAJE_ANULADO:
+            return mensaje_traspaso_con_viaje_anulado(otra.viaje.numero)
+        recibe, entrega = (
+            (viaje, movimiento) if movimiento.tipo == TIPO_VIATICO_ENTREGA
+            else (otra.viaje, otra)
+        )
+        dia = cls._dia_que_falla_sin(recibe, entrega)
+        if dia is None:
             return None
-        return mensaje_entrega_que_deja_devuelto_de_mas(cls._conductor(viaje), falla[0])
+        return mensaje_traspaso_que_no_se_puede_quitar(
+            cls._conductor(recibe), dia, recibe.numero, cls._solo_paso_a_otro(recibe, dia)
+        )
 
     def eliminar_movimiento(self, viaje_id: uuid.UUID, movimiento_id: uuid.UUID) -> None:
         viaje = self._tomar_viaje(viaje_id)
         movimiento = self._movimiento_de(viaje, movimiento_id)
         self._exigir_no_anulado(viaje)
-        motivo = self._motivo_para_no_eliminar(viaje, movimiento)
+        otras = self._otras_mitades(viaje)
+        motivo = self._motivo(viaje, movimiento, otras)
         if motivo is not None:
             raise BusinessError(motivo)
         self.movimientos.eliminar(movimiento.id)
+        otra = otras.get(movimiento.traspaso_id)
+        if otra is not None:  # lo que pasó de un viaje a otro se quita en los dos
+            self.movimientos.eliminar(otra.id)
+            self.db.expire(otra.viaje, ["viaticos"])
         self.db.expire(viaje, ["viaticos"])
 
     # ------------------------------------------------------------------ gastos

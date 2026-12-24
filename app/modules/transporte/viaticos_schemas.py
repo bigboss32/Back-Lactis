@@ -5,6 +5,7 @@ conductor de un viaje, en qué la gastó y lo que devolvió.
     Σ gastos[].valor = gastado
     Σ movimientos[tipo='entrega'].valor = entregado
     Σ movimientos[tipo='devolucion'].valor = devuelto
+    recibido ⊂ entregado y pasado ⊂ devuelto: lo que pasó de un viaje a otro sin tocar la caja
 
 Toda la plata sale con dos decimales ("0.00", nunca "0" ni "-0").
 """
@@ -27,6 +28,15 @@ class ViaticoMovimientoCreate(BaseSchema):
     concepto: str | None = Field(default=None, max_length=200)  # «en efectivo», «por Nequi»…
 
 
+class ViaticoTraspasoCreate(BaseSchema):
+    """Pasar lo que sobró de un viaje (el de la ruta) a otro del mismo conductor."""
+
+    destino_viaje_id: uuid.UUID
+    fecha: date  # no puede ser futura
+    valor: PlataPositiva
+    concepto: str | None = Field(default=None, max_length=200)
+
+
 class ViaticoMovimientoRead(TenantRead):
     viaje_id: uuid.UUID
     tipo: str  # 'entrega' | 'devolucion'
@@ -38,6 +48,11 @@ class ViaticoMovimientoRead(TenantRead):
     # el conductor tenía ese día, o el viaje anulado); null si se puede borrar. Así la
     # pantalla deshabilita el botón con ese texto en vez de ofrecer uno que siempre falla.
     motivo_para_no_eliminar: str | None = None
+    # Si no es null, esta plata pasó de un viaje a otro (no salió de la caja ni volvió).
+    # `traspaso_viaje_*` es el OTRO viaje; solo viene en GET .../viaticos.
+    traspaso_id: uuid.UUID | None = None
+    traspaso_viaje_id: uuid.UUID | None = None
+    traspaso_viaje_numero: int | None = None
 
 
 class ViaticoGastoCreate(BaseSchema):
@@ -55,6 +70,19 @@ class ViaticoGastoUpdate(BaseSchema):
     fecha: date | None = None
     concepto: str | None = Field(default=None, max_length=200)
     valor: PlataPositiva | None = None
+
+
+class ViajeParaTraspaso(BaseSchema):
+    """El otro viaje al que se le pueden pasar los viáticos que sobraron, o del que se
+    pueden traer."""
+
+    viaje_id: uuid.UUID
+    numero: int
+    origen: str
+    destino: str
+    fecha_salida: date
+    por_devolver: Decimal  # lo que el conductor tiene sin gastar de ESE viaje
+    fecha_sugerida: date  # un día en que el servidor acepta pasar todo lo que sobró
 
 
 class ViaticosDelViaje(BaseSchema):
@@ -85,3 +113,9 @@ class ViaticosDelViaje(BaseSchema):
     # caja, el chofer, la quesera o fiados): NO entran en esta cuenta; la pantalla los
     # menciona aparte si no son 0
     viaticos_como_gasto_normal: Decimal
+    recibido: Decimal = Decimal("0.00")  # parte de `entregado` que venía de otro viaje
+    pasado: Decimal = Decimal("0.00")  # parte de `devuelto` que se fue para otro viaje
+    # El siguiente viaje del mismo conductor en la misma turbo (null si todavía no existe) y
+    # el anterior más reciente en que le quedó plata (null si no hay)
+    siguiente: ViajeParaTraspaso | None = None
+    anterior: ViajeParaTraspaso | None = None

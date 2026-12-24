@@ -47,11 +47,12 @@ def _correr(motor, funcion):
         funcion()
 
 
-def test_cuelga_de_la_anterior_y_es_la_unica_cabeza():
+def test_cuelga_de_la_anterior_y_hay_una_sola_cabeza():
     script = ScriptDirectory.from_config(Config(str(BACK / "alembic.ini")))
     migracion = _modulo(REVISION)
     assert (migracion.revision, migracion.down_revision) == (REVISION, ANTERIOR)
-    assert script.get_heads() == [REVISION]
+    assert len(script.get_heads()) == 1
+    assert REVISION in {r.revision for r in script.walk_revisions()}
 
 
 def test_baja_a_lo_de_antes_sube_igual_al_modelo_y_se_repite():

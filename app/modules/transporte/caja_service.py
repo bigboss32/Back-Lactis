@@ -491,6 +491,8 @@ class CajaTurboService:
             PAGADOR_PROVEEDOR: CERO, PAGADOR_VIATICOS: CERO,
         }
         for h in hechos:
+            if h.traspaso:
+                continue  # viáticos que pasaron de un viaje a otro: ni entraron ni salieron
             if h.tipo == HECHO_COBRO:
                 cobros += h.valor
             elif h.tipo == MOV_PRESTAMO:
@@ -589,7 +591,7 @@ class CajaTurboService:
         rubros: dict[date, dict[str, Decimal]] = {t: defaultdict(lambda: CERO) for t in tramos}
         for h in hechos:
             t = inicio_del_tramo(h.fecha, granularidad)
-            efecto = efecto_en_caja(h)
+            efecto = CERO if h.traspaso else efecto_en_caja(h)
             if efecto > CERO:
                 entradas[t] += efecto
             elif efecto < CERO:

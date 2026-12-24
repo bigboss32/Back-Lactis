@@ -131,6 +131,10 @@ class Hecho:
     # calcula, viaje por viaje, lo que el conductor puso de más.
     viaje_id: uuid.UUID | None = None
     viaje_numero: int | None = None
+    # Una de las dos mitades de unos viáticos que pasaron de un viaje a otro de la MISMA
+    # turbo, el mismo día y por el mismo valor: se anulan entre sí en la caja, así que no
+    # se muestran como plata que entró ni que salió (nunca se movió).
+    traspaso: bool = False
 
 
 class MovimientoTurboRepository(BaseRepository[MovimientoTurbo]):
@@ -422,7 +426,7 @@ class CajaRepository:
             select(
                 ViajeViatico.fecha, ViajeViatico.tipo, ViajeViatico.valor,
                 ViajeViatico.viaje_id, Viaje.vehiculo_id, Viaje.conductor_nombre,
-                Viaje.numero,
+                Viaje.numero, ViajeViatico.traspaso_id,
             )
             .join(Viaje, Viaje.id == ViajeViatico.viaje_id)
             .where(*criterios)
@@ -433,7 +437,7 @@ class CajaRepository:
                 tipo=HECHO_VIATICOS_ENTREGA if f[1] == TIPO_VIATICO_ENTREGA
                 else HECHO_VIATICOS_DEVOLUCION,
                 valor=Decimal(f[2]), vehiculo_id=f[4], nombre=normalizar_nombre(f[5]),
-                viaje_id=f[3], viaje_numero=f[6],
+                viaje_id=f[3], viaje_numero=f[6], traspaso=f[7] is not None,
             )
             for f in filas
         ]

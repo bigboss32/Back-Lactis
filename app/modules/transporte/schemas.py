@@ -329,6 +329,9 @@ class ViajeRead(TenantRead):
     viaticos_entregados: Decimal  # lo que la caja le entregó al conductor
     viaticos_gastados: Decimal  # gastos del viaje pagados con esa plata
     viaticos_devueltos: Decimal  # lo que el conductor devolvió a la caja
+    # Lo que pasó de un viaje a otro sin volver a la caja: ya va DENTRO de los de arriba
+    viaticos_recibidos: Decimal = Decimal("0.00")  # parte de entregados
+    viaticos_pasados: Decimal = Decimal("0.00")  # parte de devueltos
     viaticos_saldo: Decimal
     viaticos_por_devolver: Decimal  # lo que tiene sin gastar (si el saldo es > 0)
     viaticos_puesto_de_mas: Decimal  # lo que puso de su bolsillo (si el saldo es < 0)

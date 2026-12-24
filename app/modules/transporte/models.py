@@ -22,6 +22,7 @@ from sqlalchemy import (
     Numeric,
     String,
     UniqueConstraint,
+    Uuid,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -422,6 +423,24 @@ class Viaje(TenantMixin, AuditMixin, Base):
         return self._viaticos_de(TIPO_VIATICO_DEVOLUCION)
 
     @property
+    def viaticos_recibidos(self) -> Decimal:
+        """La parte de `viaticos_entregados` que venía de lo que sobró de otro viaje."""
+        return sum(
+            (m.valor for m in self.viaticos_vigentes
+             if m.traspaso_id is not None and m.tipo == TIPO_VIATICO_ENTREGA),
+            CERO_PLATA,
+        )
+
+    @property
+    def viaticos_pasados(self) -> Decimal:
+        """La parte de `viaticos_devueltos` que no volvió a la caja: pasó a otro viaje."""
+        return sum(
+            (m.valor for m in self.viaticos_vigentes
+             if m.traspaso_id is not None and m.tipo == TIPO_VIATICO_DEVOLUCION),
+            CERO_PLATA,
+        )
+
+    @property
     def viaticos_gastados(self) -> Decimal:
         """Gastos del viaje pagados con los viáticos (en qué se gastaron)."""
         return sum(
@@ -617,6 +636,12 @@ class ViajeViatico(TenantMixin, AuditMixin, Base):
     fecha: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     valor: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     concepto: Mapped[str | None] = mapped_column(String(200))  # «en efectivo», «por Nequi»…
+    # Lo que sobró de un viaje y el conductor se llevó para otro: DOS filas con el mismo
+    # `traspaso_id`, la misma fecha y el mismo valor (una devolución en el viaje de donde
+    # sale y una entrega en el que la recibe). Esa plata nunca volvió a la caja: las dos se
+    # registran y se borran juntas, y no salen en lo que entró ni salió de la caja. Null en
+    # una entrega o devolución de verdad.
+    traspaso_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
 
     viaje: Mapped[Viaje] = relationship(back_populates="viaticos")
 
